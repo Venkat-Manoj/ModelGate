@@ -9,18 +9,20 @@ from dataclasses import dataclass
 def _int(name: str, default: int, minimum: int = 1) -> int:
     try:
         value = int(os.getenv(name, str(default)))
-    except ValueError:
-        value = default
-    return max(minimum, value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer") from exc
+    if value < minimum:
+        raise ValueError(f"{name} must be at least {minimum}")
+    return value
 
 
 def _float(name: str, default: float, minimum: float) -> float:
     try:
         value = float(os.getenv(name, str(default)))
-    except ValueError:
-        value = default
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number") from exc
     if not math.isfinite(value) or value < minimum:
-        return default
+        raise ValueError(f"{name} must be finite and at least {minimum}")
     return value
 
 
@@ -39,20 +41,42 @@ class Settings:
     openai_api_key: str | None
     circuit_failure_threshold: int
     circuit_recovery_seconds: int
+    environment: str = "development"
 
     @classmethod
     def from_env(cls) -> "Settings":
-        raw_keys = os.getenv("MODEL_GATEWAY_API_KEYS", "dev-key-local-only")
+        environment = os.getenv("MODEL_GATEWAY_ENV", "development").strip().lower()
+        if environment not in {"development", "test", "production"}:
+            raise ValueError("MODEL_GATEWAY_ENV must be development, test, or production")
+
+        raw_keys = os.getenv(
+            "MODEL_GATEWAY_API_KEYS",
+            "dev-key-local-only" if environment == "development" else "",
+        )
         keys = tuple(part.strip() for part in raw_keys.split(",") if part.strip())
         if not keys:
             raise ValueError("MODEL_GATEWAY_API_KEYS must contain at least one key")
+        if environment == "production" and any(
+            key.lower() in {"dev-key-local-only", "replace-with-a-long-random-secret", "changeme"}
+            or len(key) < 32
+            for key in keys
+        ):
+            raise ValueError(
+                "Production requires non-placeholder MODEL_GATEWAY_API_KEYS values of at least 32 characters"
+            )
 
         fallback = os.getenv("MODEL_GATEWAY_FALLBACK_PROVIDER", "").strip() or None
+        primary = os.getenv("MODEL_GATEWAY_PRIMARY_PROVIDER", "mock").strip()
+        if not primary:
+            raise ValueError("MODEL_GATEWAY_PRIMARY_PROVIDER must not be empty")
+        if fallback == primary:
+            raise ValueError("MODEL_GATEWAY_FALLBACK_PROVIDER must differ from the primary provider")
         base_url = os.getenv("OPENAI_COMPAT_BASE_URL", "").strip() or None
         api_key = os.getenv("OPENAI_COMPAT_API_KEY", "").strip() or None
         return cls(
+            environment=environment,
             api_keys=keys,
-            primary_provider=os.getenv("MODEL_GATEWAY_PRIMARY_PROVIDER", "mock").strip(),
+            primary_provider=primary,
             fallback_provider=fallback,
             max_retries=_int("MODEL_GATEWAY_MAX_RETRIES", 1, 0),
             retry_backoff_ms=_int("MODEL_GATEWAY_RETRY_BACKOFF_MS", 150, 0),

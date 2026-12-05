@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: modelgate-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health/ready
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.13
+      - key: MODEL_GATEWAY_ENV
+        value: production
+      - key: MODEL_GATEWAY_API_KEYS
+        sync: false
+      - key: MODEL_GATEWAY_PRIMARY_PROVIDER
+        value: mock
+      - key: MODEL_GATEWAY_SQLITE_PATH
+        value: /tmp/modelgate.db
+      - key: MODEL_GATEWAY_RATE_LIMIT_REQUESTS
+        value: "120"
