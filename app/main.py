@@ -1,0 +1,203 @@
+from __future__ import annotations
+
+import hmac
+import logging
+import re
+import sqlite3
+import time
+import uuid
+from typing import Annotated
+from fastapi import FastAPI, Header, HTTPException, Request, Depends, Response
+
+from app.config import Settings
+from app.gateway import CircuitBreaker, ModelGateway, ProviderUnavailable
+from app.metrics import GatewayMetrics
+from app.logging_config import configure_logging
+from app.providers.mock import MockProvider
+from app.providers.openai_compatible import OpenAICompatibleProvider
+from app.rate_limit import FixedWindowRateLimiter
+from app.schemas import ChatCompletionRequest, ChatCompletionResponse, ChatChoice, ChatMessage, Usage
+from app.storage import EventStore
+
+logger = logging.getLogger("modelgate.api")
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def create_app(settings: Settings | None = None, providers: dict | None = None) -> FastAPI:
+    configure_logging()
+    settings = settings or Settings.from_env()
+    registry = providers if providers is not None else {"mock": MockProvider()}
+    if providers is None and settings.openai_base_url and settings.openai_api_key:
+        registry["openai_compatible"] = OpenAICompatibleProvider(
+            base_url=settings.openai_base_url,
+            api_key=settings.openai_api_key,
+            timeout_seconds=settings.timeout_seconds,
+        )
+
+    breaker = CircuitBreaker(
+        failure_threshold=settings.circuit_failure_threshold,
+        recovery_seconds=settings.circuit_recovery_seconds,
+    )
+    metrics = GatewayMetrics()
+    gateway = ModelGateway(
+        providers=registry,
+        primary_provider=settings.primary_provider,
+        fallback_provider=settings.fallback_provider,
+        max_retries=settings.max_retries,
+        retry_backoff_ms=settings.retry_backoff_ms,
+        circuit=breaker,
+        timeout_seconds=settings.timeout_seconds,
+        metrics=metrics,
+    )
+    limiter = FixedWindowRateLimiter(
+        limit=settings.rate_limit_requests,
+        window_seconds=settings.rate_limit_window_seconds,
+    )
+    store = EventStore(settings.sqlite_path)
+
+    app = FastAPI(
+        title="ModelGate API Gateway",
+        description="A small, observable gateway for chat-completion providers.",
+        version="0.1.0",
+    )
+    app.state.gateway = gateway
+    app.state.providers = registry
+    app.state.store = store
+    app.state.metrics = metrics
+    app.state.breaker = breaker
+    app.state.limiter = limiter
+
+    @app.middleware("http")
+    async def correlate_requests(request: Request, call_next):
+        supplied = request.headers.get("X-Request-ID", "")
+        request_id = supplied if _REQUEST_ID_RE.fullmatch(supplied) else uuid.uuid4().hex
+        request.state.request_id = request_id
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        return response
+
+    async def authenticate(authorization: Annotated[str | None, Header()] = None) -> str:
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="Missing bearer API key")
+        supplied = authorization.removeprefix("Bearer ").strip()
+        valid = False
+        for candidate in settings.api_keys:
+            valid |= hmac.compare_digest(supplied, candidate)
+        if not valid:
+            raise HTTPException(status_code=401, detail="Invalid API key")
+        allowed, retry_after = await limiter.check(supplied)
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded",
+                headers={"Retry-After": str(retry_after)},
+            )
+        return supplied
+
+    @app.get("/health/live", tags=["health"])
+    async def liveness():
+        return {"status": "alive"}
+
+    @app.get("/health/ready", tags=["health"])
+    async def readiness():
+        if not registry:
+            raise HTTPException(status_code=503, detail="No providers are configured")
+        return {"status": "ready", "providers": sorted(registry.keys())}
+
+    @app.get("/metrics", tags=["observability"])
+    async def prometheus_metrics():
+        payload, content_type = metrics.render()
+        return Response(content=payload, media_type=content_type)
+
+    @app.get("/v1/models", tags=["models"])
+    async def models(_: str = Depends(authenticate)):
+        model_ids = ["mock"]
+        if "openai_compatible" in registry:
+            model_ids.append("openai/<upstream-model-name>")
+        return {"object": "list", "data": [{"id": model_id, "object": "model"} for model_id in model_ids]}
+
+    @app.get("/admin/providers", tags=["admin"])
+    async def provider_status(_: str = Depends(authenticate)):
+        return {"configured": sorted(registry.keys()), "circuits": breaker.snapshot()}
+
+    @app.get("/admin/events", tags=["admin"])
+    async def recent_events(limit: int = 20, _: str = Depends(authenticate)):
+        try:
+            return {"events": store.recent(limit)}
+        except sqlite3.Error as exc:
+            logger.error("event_query_failed", extra={"error_type": type(exc).__name__})
+            raise HTTPException(status_code=503, detail="Event store unavailable") from exc
+
+    @app.post("/v1/chat/completions", response_model=ChatCompletionResponse, tags=["completions"])
+    async def chat_completions(payload: ChatCompletionRequest, request: Request,
+                               _: str = Depends(authenticate)):
+        if payload.stream:
+            raise HTTPException(status_code=501, detail="Streaming is not implemented in this version")
+
+        request_id = request.state.request_id
+        prompt_text = "\n".join(f"{item.role}:{item.content}" for item in payload.messages)
+        start = time.perf_counter()
+        provider_name = gateway.route(payload.model)[0]
+        status = "error"
+        prompt_tokens = completion_tokens = None
+        try:
+            provider_name, result = await gateway.complete(
+                model=payload.model,
+                messages=payload.messages,
+                temperature=payload.temperature,
+                max_tokens=payload.max_tokens,
+            )
+            prompt_tokens = int(result["prompt_tokens"])
+            completion_tokens = int(result["completion_tokens"])
+            status = "success"
+            latency = time.perf_counter() - start
+            metrics.requests.labels(provider=provider_name, status=status).inc()
+            metrics.latency.labels(provider=provider_name).observe(latency)
+            return ChatCompletionResponse(
+                id=result.get("id", f"mg-{request_id[:12]}"),
+                created=int(result.get("created", time.time())),
+                model=payload.model,
+                choices=[ChatChoice(
+                    index=0,
+                    message=ChatMessage(role="assistant", content=result["content"]),
+                    finish_reason=result.get("finish_reason", "stop"),
+                )],
+                usage=Usage(
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=prompt_tokens + completion_tokens,
+                ),
+                provider=provider_name,
+                request_id=request_id,
+            )
+        except ProviderUnavailable as exc:
+            metrics.requests.labels(provider=provider_name, status=status).inc()
+            metrics.latency.labels(provider=provider_name).observe(time.perf_counter() - start)
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        finally:
+            latency_ms = (time.perf_counter() - start) * 1000
+            logger.info("chat_request_completed", extra={
+                "request_id": request_id, "provider": provider_name,
+                "status": status, "latency_ms": round(latency_ms, 3),
+            })
+            try:
+                store.record(
+                    request_id=request_id,
+                    provider=provider_name,
+                    model=payload.model,
+                    status=status,
+                    latency_ms=latency_ms,
+                    prompt=prompt_text,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    error_type=None if status == "success" else "provider_error",
+                )
+            except sqlite3.Error as exc:
+                logger.error("event_write_failed", extra={
+                    "request_id": request_id, "error_type": type(exc).__name__,
+                })
+
+    return app
+
+
+app = create_app()

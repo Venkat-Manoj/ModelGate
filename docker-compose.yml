@@ -1,0 +1,13 @@
+services:
+  modelgate:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - modelgate-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  modelgate-data:
