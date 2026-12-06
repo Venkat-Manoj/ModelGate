@@ -61,6 +61,9 @@ class Settings:
     db_pool_size: int = 5
     db_max_overflow: int = 10
     db_auto_create: bool = True
+    admin_api_keys: tuple[str, ...] = ()
+    metrics_auth_token: str | None = None
+    cors_origins: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -75,14 +78,29 @@ class Settings:
         keys = tuple(part.strip() for part in raw_keys.split(",") if part.strip())
         if not keys:
             raise ValueError("MODEL_GATEWAY_API_KEYS must contain at least one key")
-        if environment == "production" and any(
-            key.lower() in {"dev-key-local-only", "replace-with-a-long-random-secret", "changeme"}
-            or len(key) < 32
-            for key in keys
-        ):
-            raise ValueError(
-                "Production requires non-placeholder MODEL_GATEWAY_API_KEYS values of at least 32 characters"
-            )
+
+        raw_admin_keys = os.getenv("MODEL_GATEWAY_ADMIN_API_KEYS", "")
+        admin_keys = tuple(part.strip() for part in raw_admin_keys.split(",") if part.strip())
+
+        for label, group in (("MODEL_GATEWAY_API_KEYS", keys), ("MODEL_GATEWAY_ADMIN_API_KEYS", admin_keys)):
+            for key in group:
+                if key.startswith("sha256:"):
+                    digest = key[len("sha256:"):]
+                    if len(digest) != 64 or any(c not in "0123456789abcdefABCDEF" for c in digest):
+                        raise ValueError(f"{label} contains a malformed sha256: key digest")
+                elif environment == "production" and (
+                    key.lower() in {"dev-key-local-only", "replace-with-a-long-random-secret", "changeme"}
+                    or len(key) < 32
+                ):
+                    raise ValueError(
+                        f"Production requires non-placeholder {label} values of at least 32 characters"
+                    )
+
+        metrics_auth_token = os.getenv("MODEL_GATEWAY_METRICS_TOKEN", "").strip() or None
+        raw_cors = os.getenv("MODEL_GATEWAY_CORS_ORIGINS", "")
+        cors_origins = tuple(origin.strip().rstrip("/") for origin in raw_cors.split(",") if origin.strip())
+        if environment == "production" and "*" in cors_origins:
+            raise ValueError("Wildcard '*' in MODEL_GATEWAY_CORS_ORIGINS is not allowed in production")
 
         fallback = os.getenv("MODEL_GATEWAY_FALLBACK_PROVIDER", "").strip() or None
         primary = os.getenv("MODEL_GATEWAY_PRIMARY_PROVIDER", "mock").strip()
@@ -120,4 +138,7 @@ class Settings:
             db_pool_size=_int("MODEL_GATEWAY_DB_POOL_SIZE", 5),
             db_max_overflow=_int("MODEL_GATEWAY_DB_MAX_OVERFLOW", 10, 0),
             db_auto_create=_bool("MODEL_GATEWAY_DB_AUTO_CREATE", default_auto_create),
+            admin_api_keys=admin_keys,
+            metrics_auth_token=metrics_auth_token,
+            cors_origins=cors_origins,
         )

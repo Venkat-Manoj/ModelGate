@@ -246,6 +246,8 @@ class ModelGateway:
         if provider is None:
             raise ProviderUnavailable(f"Provider '{provider_name}' is not configured")
         if not await self.circuit.allow(provider_name):
+            if self.metrics:
+                self.metrics.circuit_open.labels(provider=provider_name).set(1)
             raise ProviderUnavailable(f"Provider '{provider_name}' circuit is open")
 
         last_error: Exception | None = None
@@ -279,6 +281,7 @@ class ModelGateway:
                 result["created"] = created
                 await self.circuit.success(provider_name)
                 if self.metrics:
+                    self.metrics.circuit_open.labels(provider=provider_name).set(0)
                     self.metrics.provider_calls.labels(provider=provider_name, outcome="success").inc()
                     self.metrics.provider_latency.labels(provider=provider_name).observe(time.perf_counter() - started)
                 return result
@@ -297,6 +300,8 @@ class ModelGateway:
                 if getattr(exc, "retryable", True) is False:
                     break
                 if attempt < self.max_retries:
+                    if self.metrics:
+                        self.metrics.provider_retries.labels(provider=provider_name).inc()
                     backoff = (self.retry_backoff_ms / 1000) * (attempt + 1)
                     retry_after = getattr(exc, "retry_after", None)
                     if isinstance(retry_after, (int, float)) and retry_after > backoff:
@@ -305,6 +310,11 @@ class ModelGateway:
                         await asyncio.sleep(backoff)
         # Count one failed provider request after its retry budget is exhausted.
         await self.circuit.failure(provider_name)
+        if self.metrics:
+            snapshot = await self.circuit.snapshot_async()
+            state_info = snapshot.get(provider_name, {})
+            if state_info.get("state") in {"open", "half_open_available"}:
+                self.metrics.circuit_open.labels(provider=provider_name).set(1)
         raise ProviderUnavailable(f"Provider '{provider_name}' failed: {type(last_error).__name__}") from last_error
 
     async def complete(self, *, model: str, messages: list[ChatMessage], temperature: float,
@@ -319,6 +329,10 @@ class ModelGateway:
         except ProviderUnavailable:
             if not self.fallback_provider or self.fallback_provider == primary:
                 raise
+            if self.metrics:
+                self.metrics.fallback_calls.labels(
+                    from_provider=primary, to_provider=self.fallback_provider
+                ).inc()
             result = await self._call_provider(
                 self.fallback_provider, model=upstream_model, messages=messages,
                 temperature=temperature, max_tokens=max_tokens,

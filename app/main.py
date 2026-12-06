@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import logging
 import re
@@ -11,6 +12,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Any
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request, Depends, Response
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import Settings
 from app.gateway import CircuitBreaker, ModelGateway, ProviderUnavailable, RedisCircuitBreaker
@@ -28,6 +30,19 @@ from app.storage import EventStore
 
 logger = logging.getLogger("modelgate.api")
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def verify_bearer_key(supplied: str, configured_keys: tuple[str, ...]) -> bool:
+    if not supplied or not configured_keys:
+        return False
+    supplied_digest = hashlib.sha256(supplied.encode("utf-8")).hexdigest()
+    valid = False
+    for candidate in configured_keys:
+        if candidate.startswith("sha256:"):
+            valid |= hmac.compare_digest(supplied_digest, candidate[len("sha256:"):].lower())
+        else:
+            valid |= hmac.compare_digest(supplied, candidate)
+    return valid
 
 
 def create_app(
@@ -139,6 +154,16 @@ def create_app(
     app.state.breaker = breaker
     app.state.limiter = limiter
 
+    if settings.cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(settings.cors_origins),
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+            expose_headers=["X-Request-ID", "Retry-After"],
+        )
+
     @app.middleware("http")
     async def correlate_requests(request: Request, call_next):
         supplied = request.headers.get("X-Request-ID", "")
@@ -146,27 +171,50 @@ def create_app(
         request.state.request_id = request_id
         response = await call_next(request)
         response.headers["X-Request-ID"] = request_id
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Cache-Control", "no-store")
         return response
 
-    async def authenticate(authorization: Annotated[str | None, Header()] = None) -> str:
+    rate_backend = "redis" if redis_client is not None else "memory"
+
+    def _extract_bearer(authorization: str | None) -> str:
         if not authorization or not authorization.startswith("Bearer "):
             raise HTTPException(status_code=401, detail="Missing bearer API key")
-        supplied = authorization.removeprefix("Bearer ").strip()
-        valid = False
-        for candidate in settings.api_keys:
-            valid |= hmac.compare_digest(supplied, candidate)
-        if not valid:
-            raise HTTPException(status_code=401, detail="Invalid API key")
+        return authorization.removeprefix("Bearer ").strip()
+
+    async def _enforce_rate_limit(key: str) -> None:
         try:
-            allowed, retry_after = await limiter.check(supplied)
+            allowed, retry_after = await limiter.check(key)
         except RateLimiterUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         if not allowed:
+            metrics.rate_limit_rejections.labels(backend=rate_backend).inc()
             raise HTTPException(
                 status_code=429,
                 detail="Rate limit exceeded",
                 headers={"Retry-After": str(retry_after)},
             )
+
+    async def authenticate(authorization: Annotated[str | None, Header()] = None) -> str:
+        supplied = _extract_bearer(authorization)
+        if not (
+            verify_bearer_key(supplied, settings.api_keys)
+            or verify_bearer_key(supplied, settings.admin_api_keys)
+        ):
+            raise HTTPException(status_code=401, detail="Invalid API key")
+        await _enforce_rate_limit(supplied)
+        return supplied
+
+    async def require_admin(authorization: Annotated[str | None, Header()] = None) -> str:
+        supplied = _extract_bearer(authorization)
+        is_admin = verify_bearer_key(supplied, settings.admin_api_keys)
+        is_user = verify_bearer_key(supplied, settings.api_keys)
+        if not (is_admin or is_user):
+            raise HTTPException(status_code=401, detail="Invalid API key")
+        if settings.admin_api_keys and not is_admin:
+            raise HTTPException(status_code=403, detail="Admin API key required")
+        await _enforce_rate_limit(supplied)
         return supplied
 
     @app.get("/health/live", tags=["health"])
@@ -194,7 +242,12 @@ def create_app(
         }
 
     @app.get("/metrics", tags=["observability"])
-    async def prometheus_metrics():
+    async def prometheus_metrics(authorization: Annotated[str | None, Header()] = None):
+        if settings.metrics_auth_token:
+            supplied = _extract_bearer(authorization)
+            allowed_tokens = (settings.metrics_auth_token,) + settings.admin_api_keys
+            if not verify_bearer_key(supplied, allowed_tokens):
+                raise HTTPException(status_code=401, detail="Invalid metrics bearer token")
         payload, content_type = metrics.render()
         return Response(content=payload, media_type=content_type)
 
@@ -206,11 +259,11 @@ def create_app(
         return {"object": "list", "data": [{"id": model_id, "object": "model"} for model_id in model_ids]}
 
     @app.get("/admin/providers", tags=["admin"])
-    async def provider_status(_: str = Depends(authenticate)):
+    async def provider_status(_: str = Depends(require_admin)):
         return {"configured": sorted(registry.keys()), "circuits": await breaker.snapshot_async()}
 
     @app.get("/admin/events", tags=["admin"])
-    async def recent_events(limit: int = 20, _: str = Depends(authenticate)):
+    async def recent_events(limit: int = 20, _: str = Depends(require_admin)):
         try:
             return {"events": await asyncio.to_thread(store.recent, limit)}
         except store_errors as exc:
