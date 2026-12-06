@@ -41,6 +41,7 @@ def test_liveness_and_readiness(client):
     ready = client.get("/health/ready").json()
     assert ready["status"] == "ready"
     assert "mock" in ready["providers"]
+    assert ready["components"] == {"providers": True, "event_store": True}
 
 
 def test_chat_completion_returns_openai_style_response_and_event(client):

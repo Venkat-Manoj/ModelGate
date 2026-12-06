@@ -55,8 +55,8 @@ Edit `.env` and replace `MODEL_GATEWAY_API_KEYS` with a long random secret. Then
 
 Verify locally in a browser or HTTP client:
 
-- Liveness: `http://127.0.0.1:8000/health/live`
-- Readiness: `http://127.0.0.1:8000/health/ready`
+- Liveness: `http://127.0.0.1:8000/health/live` (process check)
+- Readiness: `http://127.0.0.1:8000/health/ready` (requires a provider and available event store)
 - Swagger UI & OpenAPI schema: `http://127.0.0.1:8000/docs` and `http://127.0.0.1:8000/openapi.json`
 
 ### Linux / macOS
@@ -71,13 +71,20 @@ cp .env.example .env
 python -m uvicorn app.main:app --reload
 ```
 
+## Production configuration
+
+For hosted deployments set `MODEL_GATEWAY_ENV=production` and supply
+`MODEL_GATEWAY_API_KEYS` through the host's secret manager. Production startup
+rejects missing and known placeholder keys. Never commit `.env`.
+
 ## Environment Configuration
 
 All variables can be configured via `.env` (see [.env.example](.env.example); keep `.env` out of version control):
 
 | Variable | Default | Purpose |
 |---|---:|---|
-| `MODEL_GATEWAY_API_KEYS` | local dev key | Comma-separated accepted bearer keys; replace before use |
+| `MODEL_GATEWAY_ENV` | `development` | One of `development`, `test`, or `production`; production rejects missing and known placeholder API keys |
+| `MODEL_GATEWAY_API_KEYS` | local dev key in development only | Comma-separated accepted bearer keys; each production key must be at least 32 characters and provided as a host secret |
 | `MODEL_GATEWAY_PRIMARY_PROVIDER` | `mock` | Default provider for unprefixed model IDs |
 | `MODEL_GATEWAY_FALLBACK_PROVIDER` | empty | Optional distinct fallback adapter name |
 | `MODEL_GATEWAY_MAX_RETRIES` | `1` | Retries after initial provider call failure |
@@ -112,7 +119,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/v1/chat/completions" 
 | Method | Route | Authentication | Use |
 |---|---|---|---|
 | `GET` | `/health/live` | none | Process liveness |
-| `GET` | `/health/ready` | none | Configured provider availability (no upstream probe) |
+| `GET` | `/health/ready` | none | Configured provider and event-store availability (no upstream probe) |
 | `GET` | `/metrics` | none | Prometheus exposition; restrict at the network layer |
 | `GET` | `/v1/models` | bearer key | Advertised model routes |
 | `POST` | `/v1/chat/completions` | bearer key | OpenAI-style chat completion (`provider` & `request_id` included) |
@@ -130,7 +137,7 @@ Run the offline unit test suite and syntax checks (no API keys or external netwo
 ```
 
 **Independent Windows verification (Python 3.13.13):**
-- `.\.venv\Scripts\python.exe -m pytest -q`: **25 passed, 0 failed** (`2` dependency deprecation warnings from FastAPI telemetry / Starlette `TestClient`).
+- `python -m pytest -q`: **33 passed, 0 failed**.
 - `.\.venv\Scripts\python.exe -m compileall -q app tests scripts`: passed.
 - Local Uvicorn check (stopped manually afterward; not a deployment): `GET /health/live` HTTP `200`, `GET /docs` HTTP `200`, OpenAPI schema loaded successfully.
 
@@ -142,11 +149,15 @@ To run the repeatable local mock-provider benchmark (`scripts/load_test.py`) wit
 .\.venv\Scripts\python.exe scripts/load_test.py --api-key load-test-key --requests 500 --concurrency 20
 ```
 
-**Codex execution environment load-test measurement (separate mock run, not independently reproduced on Windows):**
-- **Requests / Concurrency:** `500` / `20`
-- **Throughput:** `55.77 requests/second` (`8.9649 s` total)
-- **Latency:** Average `349.63 ms`, p50 `360.95 ms`, p95 `489.96 ms`, p99 `520.60 ms`
-- **Errors:** `0` (`0%`)
+**Local Windows mock-provider measurements** (Python 3.13.13, Uvicorn loopback, 200 requests per run, SQLite in a temporary directory, no external provider):
+
+| Concurrency | Throughput | Average latency | p50 | p95 | p99 | Errors |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 171.23 req/s | 5.83 ms | 5.56 ms | 8.63 ms | 13.41 ms | 0/200 |
+| 5 | 218.41 req/s | 22.36 ms | 21.24 ms | 31.90 ms | 64.14 ms | 0/200 |
+| 20 | 211.73 req/s | 90.54 ms | 91.34 ms | 111.77 ms | 114.14 ms | 0/200 |
+
+One local Windows run per concurrency, against loopback Uvicorn using the mock provider and SQLite in a fresh temporary directory. These short runs are descriptive local measurements, not real-provider or production capacity results. To reproduce, run the server with `MODEL_GATEWAY_PRIMARY_PROVIDER=mock`, a temporary SQLite path, and a rate limit above 200, then run `scripts/load_test.py` with `--requests 200` at each concurrency.
 
 ## Docker Instructions and Limitations
 
@@ -159,6 +170,23 @@ docker compose up --build
 ```
 
 **Docker verification limitation:** Docker was not installed or available on `PATH` during verification, so **no Docker image build or container startup test has been executed or verified**.
+
+## Optional Render deployment
+
+`render.yaml` is a Blueprint template for a no-cost hobby deployment. To deploy,
+push this branch and create a Render Blueprint from the repository, provide
+`MODEL_GATEWAY_API_KEYS` as a secret when prompted, review the service plan, then
+start the deployment from the Render dashboard. No service is created by this
+repository change. After deployment, verify `/health/live`, `/health/ready`,
+`/metrics`, and one authenticated mock completion. Roll back by selecting the
+previous successful deploy in Render's dashboard.
+
+The free service sleeps when idle and has an ephemeral filesystem. This template
+stores SQLite under `/tmp`, so audit events are disposable across restarts or
+deploys. It is a public demonstration configuration, not appropriate for durable
+audit retention or production workloads. Render documents free services as
+intended for testing and hobby projects, not production
+([free service limitations](https://render.com/docs/free)).
 
 ## Security Considerations
 

@@ -180,6 +180,63 @@ def test_empty_provider_registry_is_not_ready(base_settings):
     assert client.get("/health/ready").status_code == 503
 
 
-def test_non_finite_timeout_configuration_uses_safe_default(monkeypatch):
+def test_degraded_event_store_is_not_ready(base_settings):
+    app = create_app(base_settings)
+    app.state.store.available = False
+    response = TestClient(app).get("/health/ready")
+    assert response.status_code == 503
+    assert response.json()["detail"]["components"] == {
+        "providers": True,
+        "event_store": False,
+    }
+
+
+def test_model_list_does_not_advertise_unconfigured_mock_provider(base_settings):
+    client = TestClient(create_app(base_settings, providers={"custom": object()}))
+    response = client.get("/v1/models", headers=headers())
+    assert response.status_code == 200
+    assert response.json()["data"] == []
+
+
+def test_production_configuration_requires_explicit_non_placeholder_key(monkeypatch):
+    from app.config import Settings
+
+    monkeypatch.setenv("MODEL_GATEWAY_ENV", "production")
+    monkeypatch.delenv("MODEL_GATEWAY_API_KEYS", raising=False)
+    with pytest.raises(ValueError, match="must contain at least one key"):
+        Settings.from_env()
+
+    monkeypatch.setenv("MODEL_GATEWAY_API_KEYS", "replace-with-a-long-random-secret")
+    with pytest.raises(ValueError, match="non-placeholder"):
+        Settings.from_env()
+
+    monkeypatch.setenv("MODEL_GATEWAY_API_KEYS", "test-production-key-that-is-32-chars-long")
+    assert Settings.from_env().environment == "production"
+
+
+def test_non_finite_timeout_configuration_fails_fast(monkeypatch):
     monkeypatch.setenv("MODEL_GATEWAY_TIMEOUT_SECONDS", "nan")
-    assert Settings.from_env().timeout_seconds == 20.0
+    with pytest.raises(ValueError, match="finite"):
+        Settings.from_env()
+
+
+@pytest.mark.parametrize(
+    ("variable", "value", "message"),
+    [
+        ("MODEL_GATEWAY_MAX_RETRIES", "many", "must be an integer"),
+        ("MODEL_GATEWAY_RATE_LIMIT_REQUESTS", "0", "must be at least 1"),
+        ("MODEL_GATEWAY_TIMEOUT_SECONDS", "soon", "must be a number"),
+        ("MODEL_GATEWAY_PRIMARY_PROVIDER", "   ", "must not be empty"),
+    ],
+)
+def test_invalid_configuration_fails_fast(monkeypatch, variable, value, message):
+    monkeypatch.setenv(variable, value)
+    with pytest.raises(ValueError, match=message):
+        Settings.from_env()
+
+
+def test_primary_and_fallback_must_be_distinct(monkeypatch):
+    monkeypatch.setenv("MODEL_GATEWAY_PRIMARY_PROVIDER", "mock")
+    monkeypatch.setenv("MODEL_GATEWAY_FALLBACK_PROVIDER", "mock")
+    with pytest.raises(ValueError, match="must differ"):
+        Settings.from_env()

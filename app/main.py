@@ -100,9 +100,20 @@ def create_app(settings: Settings | None = None, providers: dict | None = None) 
 
     @app.get("/health/ready", tags=["health"])
     async def readiness():
-        if not registry:
-            raise HTTPException(status_code=503, detail="No providers are configured")
-        return {"status": "ready", "providers": sorted(registry.keys())}
+        components = {
+            "providers": bool(registry),
+            "event_store": bool(store.available),
+        }
+        if not all(components.values()):
+            raise HTTPException(
+                status_code=503,
+                detail={"status": "not_ready", "components": components},
+            )
+        return {
+            "status": "ready",
+            "providers": sorted(registry.keys()),
+            "components": components,
+        }
 
     @app.get("/metrics", tags=["observability"])
     async def prometheus_metrics():
@@ -111,7 +122,7 @@ def create_app(settings: Settings | None = None, providers: dict | None = None) 
 
     @app.get("/v1/models", tags=["models"])
     async def models(_: str = Depends(authenticate)):
-        model_ids = ["mock"]
+        model_ids = ["mock"] if "mock" in registry else []
         if "openai_compatible" in registry:
             model_ids.append("openai/<upstream-model-name>")
         return {"object": "list", "data": [{"id": model_id, "object": "model"} for model_id in model_ids]}
