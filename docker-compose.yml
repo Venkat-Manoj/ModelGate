@@ -4,7 +4,14 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     env_file:
-      - .env
+      - path: .env
+        required: false
+    environment:
+      MODEL_GATEWAY_ENV: ${MODEL_GATEWAY_ENV:-development}
+      MODEL_GATEWAY_API_KEYS: ${MODEL_GATEWAY_API_KEYS:-dev-key-local-only}
+      MODEL_GATEWAY_PRIMARY_PROVIDER: ${MODEL_GATEWAY_PRIMARY_PROVIDER:-mock}
+      MODEL_GATEWAY_SQLITE_PATH: /app/data/modelgate.db
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-1}
     volumes:
       - modelgate-data:/app/data
     restart: unless-stopped
