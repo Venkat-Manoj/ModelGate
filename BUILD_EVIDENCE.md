@@ -33,3 +33,12 @@ These remain single-run local mock-provider measurements, not upstream LLM perfo
 - **Live external LLM provider call:** Opt-in test (`tests/test_live_provider.py`, `-m live_provider`) is implemented and skipped unless `RUN_LIVE_PROVIDER_TESTS=1`, `OPENAI_COMPAT_BASE_URL`, and `OPENAI_COMPAT_API_KEY` are supplied.
 - **Live cloud deployment:** `render.yaml` and Compose production topologies are defined, but no live cloud deployment was executed (requires user billing/account approval).
 - **Local Windows container/daemon execution:** Container and Redis/PostgreSQL daemon verification ran in GitHub Actions Linux runners rather than locally on Windows.
+
+## Live Groq Provider Verification — December 6, 2026
+
+- Direct Groq API authentication and model listing: HTTP 200.
+- GPT-OSS 20B chat completion: HTTP 200.
+- ModelGate live provider integration test: 1 passed.
+- Offline regression suite: 57 passed.
+- GitHub Actions on commit 1de4787: all 4 jobs passed.
+- API credentials were supplied through local environment variables and were not committed.
