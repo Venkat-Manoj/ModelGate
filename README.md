@@ -50,7 +50,7 @@ Copy-Item .env.example .env
 Edit `.env` and replace `MODEL_GATEWAY_API_KEYS` with a long random secret. Then start the local server:
 
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --env-file .env
 ```
 
 Verify locally in a browser or HTTP client:
@@ -68,7 +68,7 @@ source .venv/bin/activate
 python -m pip install -r requirements-dev.txt
 cp .env.example .env
 # Set MODEL_GATEWAY_API_KEYS in .env to a long random secret
-python -m uvicorn app.main:app --reload
+python -m uvicorn app.main:app --reload --env-file .env
 ```
 
 ## Production configuration
@@ -146,7 +146,7 @@ Run the offline unit test suite and syntax checks (no API keys or external netwo
 To run the repeatable local mock-provider benchmark (`scripts/load_test.py`) with a dedicated local key and elevated rate limit (`MODEL_GATEWAY_RATE_LIMIT_REQUESTS=10000`) against a running Uvicorn server:
 
 ```powershell
-.\.venv\Scripts\python.exe scripts/load_test.py --api-key load-test-key --requests 500 --concurrency 20
+.\.venv\Scripts\python.exe scripts/load_test.py --api-key load-test-key --requests 200 --concurrency 20
 ```
 
 **Local Windows mock-provider measurements** (Python 3.13.13, Uvicorn loopback, 200 requests per run, SQLite in a temporary directory, no external provider):

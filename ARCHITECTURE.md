@@ -34,7 +34,7 @@ SQLite stores a SHA-256 prompt hash, not raw content. A plain hash of low-entrop
 ## Operational endpoints
 
 - `GET /health/live`: process liveness.
-- `GET /health/ready`: reports 503 only when no provider is configured. It does not make a paid or live upstream probe.
+- `GET /health/ready`: reports 503 when no provider is configured or the event store is unavailable. It does not make a paid or live upstream probe.
 - `GET /metrics`: Prometheus request counts, provider attempt counts, request latency and provider-call latency.
 - `GET /admin/providers`: configured adapters and breaker snapshots; requires a bearer API key.
 - `GET /admin/events`: recent metadata; `limit` is clamped to 1–100 and requires a bearer API key.

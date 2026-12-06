@@ -4,9 +4,9 @@
 
 ## Automated checks
 
-- **Local:** Python 3.13.13; `python -m pytest -q` passed (33 tests); `python -m compileall -q app tests scripts` passed.
-- **GitHub Actions:** [Run #47614240891](https://github.com/Venkat-Manoj/ModelGate/actions/runs/47614240891) passed on the pull request head for Python 3.11 and 3.13. Both jobs completed dependency installation, compilation, offline tests, and the tracked-secret/database guard.
-- Tests cover request validation, authentication, rate limiting, provider routing, timeouts/retries, circuit-breaker recovery, fallback, SQLite event-store behavior, readiness, and metrics.
+- **Current branch local check:** Python 3.13.13; `python -m pytest -q` passed (34 tests); `python -m compileall -q app tests scripts` passed. The added test verifies that the explicitly supported `:memory:` SQLite path retains its schema and events across operations.
+- **GitHub Actions baseline:** [Run #47621683769](https://github.com/Venkat-Manoj/ModelGate/actions/runs/47621683769) passed on `main` commit `b5e9b1e844bd9b9888b41b88fd0f331de5a78aa3` for Python 3.11 and 3.13 with the prior 33-test suite. The current handoff branch has not yet been run in Actions; the workflow triggers on pushes to `main` and pull requests targeting `main`.
+- Tests cover request validation, authentication, rate limiting, provider routing, timeouts/retries, circuit-breaker recovery, fallback, file-backed and in-memory SQLite event-store behavior, readiness, and metrics.
 
 ## Local mock-path load observation
 

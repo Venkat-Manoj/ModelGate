@@ -131,6 +131,18 @@ def test_sqlite_store_persists_only_prompt_hash(tmp_path):
     assert "private prompt" not in str(row)
 
 
+def test_in_memory_sqlite_store_retains_schema_and_events():
+    store = EventStore(":memory:")
+    store.record(request_id="rid", provider="mock", model="mock", status="success",
+                 latency_ms=1.0, prompt="memory-only prompt")
+
+    rows = store.recent()
+
+    assert len(rows) == 1
+    assert rows[0]["prompt_hash"] == EventStore.hash_prompt("memory-only prompt")
+    assert "memory-only prompt" not in str(rows[0])
+
+
 def test_storage_failure_does_not_replace_successful_completion(base_settings, monkeypatch):
     app = create_app(base_settings)
     monkeypatch.setattr(app.state.store, "record", lambda **kwargs: (_ for _ in ()).throw(sqlite3.OperationalError("disk full")))

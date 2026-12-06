@@ -15,9 +15,17 @@ class EventStore:
     def __init__(self, path: str):
         self.path = path
         self._lock = threading.Lock()
+        self._memory_connection: sqlite3.Connection | None = None
         self.available = True
         try:
-            if path != ":memory:":
+            if path == ":memory:":
+                # Keep one connection alive: each new sqlite3.connect(":memory:")
+                # creates a separate database, so per-operation connections lose the schema.
+                self._memory_connection = sqlite3.connect(
+                    path, timeout=10, check_same_thread=False
+                )
+                self._memory_connection.row_factory = sqlite3.Row
+            else:
                 os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
             self._initialize()
         except (OSError, sqlite3.Error) as exc:
@@ -25,6 +33,8 @@ class EventStore:
             logger.error("event_store_initialization_failed", extra={"error_type": type(exc).__name__})
 
     def _connect(self) -> sqlite3.Connection:
+        if self._memory_connection is not None:
+            return self._memory_connection
         connection = sqlite3.connect(self.path, timeout=10)
         connection.row_factory = sqlite3.Row
         return connection
