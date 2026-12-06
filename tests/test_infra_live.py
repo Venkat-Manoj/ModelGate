@@ -37,12 +37,14 @@ def test_multi_worker_uvicorn_with_real_postgres_and_redis():
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
     api_key = "infra-live-test-key-at-least-32-chars"
+    admin_key = "infra-admin-test-key-at-least-32-chars"
 
     env = os.environ.copy()
     env.update(
         {
             "MODEL_GATEWAY_ENV": "production",
             "MODEL_GATEWAY_API_KEYS": api_key,
+            "MODEL_GATEWAY_ADMIN_API_KEYS": admin_key,
             "MODEL_GATEWAY_PRIMARY_PROVIDER": "mock",
             "MODEL_GATEWAY_RATE_LIMIT_REQUESTS": "5",
             "MODEL_GATEWAY_RATE_LIMIT_WINDOW_SECONDS": "60",
@@ -85,6 +87,11 @@ def test_multi_worker_uvicorn_with_real_postgres_and_redis():
         assert ready_body["components"] == {"providers": True, "event_store": True, "redis": True}
 
         headers = {"Authorization": f"Bearer {api_key}"}
+        admin_headers = {"Authorization": f"Bearer {admin_key}"}
+
+        # Avoid crossing a 60s fixed-window boundary mid-burst.
+        if time.time() % 60 > 55:
+            time.sleep(6.0)
 
         async def burst():
             async with httpx.AsyncClient(timeout=5.0) as client:
@@ -103,7 +110,8 @@ def test_multi_worker_uvicorn_with_real_postgres_and_redis():
         assert codes.count(200) == 5
         assert codes.count(429) == 2
 
-        events_res = httpx.get(f"{base_url}/admin/events", headers=headers, timeout=5.0)
+        assert httpx.get(f"{base_url}/admin/events", headers=headers, timeout=5.0).status_code == 403
+        events_res = httpx.get(f"{base_url}/admin/events", headers=admin_headers, timeout=5.0)
         assert events_res.status_code == 200
         events = events_res.json()["events"]
         assert len(events) >= 5
