@@ -153,11 +153,11 @@ To run the repeatable local mock-provider benchmark (`scripts/load_test.py`) wit
 
 | Concurrency | Throughput | Average latency | p50 | p95 | p99 | Errors |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 303.38 req/s | 3.29 ms | 3.13 ms | 4.19 ms | 6.05 ms | 0/200 |
-| 5 | 397.92 req/s | 12.38 ms | 12.12 ms | 14.07 ms | 16.53 ms | 0/200 |
-| 20 | 389.65 req/s | 49.20 ms | 50.09 ms | 58.64 ms | 70.83 ms | 0/200 |
+| 1 | 171.23 req/s | 5.83 ms | 5.56 ms | 8.63 ms | 13.41 ms | 0/200 |
+| 5 | 218.41 req/s | 22.36 ms | 21.24 ms | 31.90 ms | 64.14 ms | 0/200 |
+| 20 | 211.73 req/s | 90.54 ms | 91.34 ms | 111.77 ms | 114.14 ms | 0/200 |
 
-These are short local mock-path measurements, not real-provider or production capacity results.
+One local Windows run per concurrency, against loopback Uvicorn using the mock provider and SQLite in a fresh temporary directory. These short runs are descriptive local measurements, not real-provider or production capacity results. To reproduce, run the server with `MODEL_GATEWAY_PRIMARY_PROVIDER=mock`, a temporary SQLite path, and a rate limit above 200, then run `scripts/load_test.py` with `--requests 200` at each concurrency.
 
 ## Docker Instructions and Limitations
 

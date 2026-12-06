@@ -1,51 +1,27 @@
-# Build and Verification Record
+# ModelGate Verification Evidence
 
-**Verification date:** 2026-12-06 (Asia/Calcutta)  
-**Project:** ModelGate 0.1.0  
-**Scope:** Local engineering MVP using the mock provider and FastAPI `TestClient` / local Uvicorn only. No live upstream provider tests, Docker container runs, distributed coordination checks, or production deployments were executed.
+**Scope:** Local engineering MVP. Provider tests used the deterministic mock or mocked HTTP clients. No live upstream provider or production deployment was tested.
 
-## 1. Independent Windows Verification
+## Automated checks
 
-- **Environment:** Windows, **Python 3.13.13** (`python`).
-- **Command:** `python -m pytest -q`
-- **Outcome:** **33 passed, 0 failed, 0 skipped**. Pytest collected 11 tests in `tests/test_gateway.py` and 22 in `tests/test_hardening.py`.
-- **Syntax Compilation:** `python -m compileall -q app tests scripts` — passed (`exit 0`).
-- **Local Uvicorn Runtime Check (manually stopped after verification; not a deployment):**
-  - Uvicorn started cleanly.
-  - `GET /health/live` returned HTTP `200`.
-  - `GET /docs` returned HTTP `200`.
-  - OpenAPI schema loaded successfully.
-- **Automated Test Coverage (33 offline tests across `tests/test_gateway.py` and `tests/test_hardening.py`):**
-  - Auth rejection (`401` missing/invalid key), constant-time comparison, and atomic concurrency rate limiting (`429` with `Retry-After`).
-  - Schema bounds (`422` extra fields, empty messages, `>200,000` combined character limit) and `HTTP 501` rejection for `stream=true`.
-  - Async timeouts, bounded retries (`HTTP 408/425/429/5xx` vs non-retryable `400`/invalid schema), single concurrent half-open circuit-breaker probe, and one-hop fallback routing.
-  - SQLite SHA-256 prompt-hash metadata persistence (`prompt_hash`, no raw prompt/completion text), graceful degradation on SQLite write errors, `X-Request-ID` correlation, Prometheus `/metrics`, health readiness/liveness, and `/admin/*` authorization.
+- **Local:** Python 3.13.13; `python -m pytest -q` passed (33 tests); `python -m compileall -q app tests scripts` passed.
+- **GitHub Actions:** [Run #47614240891](https://github.com/Venkat-Manoj/ModelGate/actions/runs/47614240891) passed on the pull request head for Python 3.11 and 3.13. Both jobs completed dependency installation, compilation, offline tests, and the tracked-secret/database guard.
+- Tests cover request validation, authentication, rate limiting, provider routing, timeouts/retries, circuit-breaker recovery, fallback, SQLite event-store behavior, readiness, and metrics.
 
-## 2. Codex Execution Environment Measurements
+## Local mock-path load observation
 
-Attributed strictly to Codex's separate build/verification environment (not independently reproduced on Windows):
+One run at each concurrency against loopback Uvicorn on Windows, using the mock provider and SQLite in a fresh temporary directory. Each run sent 200 requests; all returned without errors.
 
-- **Codex test progression:** Earlier snapshots recorded 11 baseline tests and 25 tests after hardening. Those counts are superseded by the latest **33 passed** result in Section 1 for the referenced feature branch.
-- **Codex local mock load run (`scripts/load_test.py`):** Executed against local Uvicorn (`mock` provider, temporary local key, `10,000` req/min rate limit, local SQLite):
+| Concurrency | Throughput | Mean | p50 | p95 | p99 | Errors |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 171.23 req/s | 5.83 ms | 5.56 ms | 8.63 ms | 13.41 ms | 0/200 |
+| 5 | 218.41 req/s | 22.36 ms | 21.24 ms | 31.90 ms | 64.14 ms | 0/200 |
+| 20 | 211.73 req/s | 90.54 ms | 91.34 ms | 111.77 ms | 114.14 ms | 0/200 |
 
-| Measure | Codex Observed Result |
-|---|---:|
-| Requests / concurrency | 500 / 20 |
-| Throughput | 55.77 requests/second |
-| Average latency | 349.63 ms |
-| p50 latency | 360.95 ms |
-| p95 latency | 489.96 ms |
-| p99 latency | 520.60 ms |
-| Errors | 0 (0%) |
+These are single-run local mock-provider observations, not real-provider performance, a capacity guarantee, or production evidence. Reproduce with a loopback Uvicorn process configured for the mock provider, a temporary SQLite path, and a request limit above 200, then run `scripts/load_test.py --requests 200` at concurrency 1, 5, and 20.
 
-## 3. Release Security & Hygiene Audit
+## Limitations
 
-- **Secret & Path Scan:** Scanned all 29 non-ignored files in the repository before commit; **0 real API keys, credentials, private URLs, or machine-specific user paths** found (the only regex match was the literal test placeholder `api_key="never-logged"` in `tests/test_hardening.py`).
-- **Git Exclusions Verified:** Confirmed via `git check-ignore` and `git status --ignored --short` that `.env`, `.venv/`, `__pycache__/`, `.pytest_cache/`, and `data/` (containing local `.db` files) are strictly excluded. `.env.example` contains placeholders only.
-- **CI Workflow Added:** Added `.github/workflows/ci.yml` running offline on Python `3.11` and `3.13` (`compileall` + `pytest -q` + secret/DB tracking guard) without external API calls or paid credentials.
-
-## 4. Known Verification Gaps & MVP Limits
-
-- **Docker not verified:** `docker` CLI was unavailable; `Dockerfile` and `docker-compose.yml` were inspected only, not built or run.
-- **No live upstream provider tests:** `OpenAICompatibleProvider` was verified against mocked HTTPX clients/responses, not a live external API.
-- **MVP scope limits:** Plaintext shared bearer keys for API + admin routes, unauthenticated `/metrics` and `/health/*`, single-process memory rate limits/breakers, and local single-host SQLite.
+- Docker was not available on the verification machine; the image and Compose stack were not run.
+- No live upstream calls or production deployments were performed.
+- The service is a local MVP: rate-limit and circuit-breaker state is per process; shared bearer keys cover admin and user routes; health and metrics routes are unauthenticated; SQLite is single-host storage.
