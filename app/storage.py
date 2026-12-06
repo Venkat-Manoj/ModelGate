@@ -82,6 +82,22 @@ class EventStore:
             )
             connection.commit()
 
+    def ping(self) -> bool:
+        if not self.available:
+            return False
+        try:
+            with self._lock, self._connect() as connection:
+                connection.execute("SELECT 1")
+            return True
+        except sqlite3.Error:
+            return False
+
+    def close(self) -> None:
+        if self._memory_connection is not None:
+            with self._lock:
+                self._memory_connection.close()
+                self._memory_connection = None
+
     def recent(self, limit: int = 20) -> list[dict]:
         if not self.available:
             raise sqlite3.OperationalError("Event store is unavailable")

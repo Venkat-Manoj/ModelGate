@@ -57,6 +57,10 @@ class Settings:
     redis_url: str | None = None
     redis_key_prefix: str = "modelgate"
     redis_fail_open: bool = True
+    database_url: str | None = None
+    db_pool_size: int = 5
+    db_max_overflow: int = 10
+    db_auto_create: bool = True
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -90,6 +94,10 @@ class Settings:
         api_key = os.getenv("OPENAI_COMPAT_API_KEY", "").strip() or None
         redis_url = os.getenv("MODEL_GATEWAY_REDIS_URL", os.getenv("REDIS_URL", "")).strip() or None
         redis_key_prefix = os.getenv("MODEL_GATEWAY_REDIS_KEY_PREFIX", "modelgate").strip() or "modelgate"
+        database_url = os.getenv("MODEL_GATEWAY_DATABASE_URL", os.getenv("DATABASE_URL", "")).strip() or None
+        if database_url is not None and not database_url.startswith(("postgresql", "postgres://", "sqlite")):
+            raise ValueError("MODEL_GATEWAY_DATABASE_URL must be a postgresql or sqlite URL")
+        default_auto_create = environment != "production" or database_url is None or database_url.startswith("sqlite")
         return cls(
             environment=environment,
             api_keys=keys,
@@ -108,4 +116,8 @@ class Settings:
             redis_url=redis_url,
             redis_key_prefix=redis_key_prefix,
             redis_fail_open=_bool("MODEL_GATEWAY_REDIS_FAIL_OPEN", True),
+            database_url=database_url,
+            db_pool_size=_int("MODEL_GATEWAY_DB_POOL_SIZE", 5),
+            db_max_overflow=_int("MODEL_GATEWAY_DB_MAX_OVERFLOW", 10, 0),
+            db_auto_create=_bool("MODEL_GATEWAY_DB_AUTO_CREATE", default_auto_create),
         )

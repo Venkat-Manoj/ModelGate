@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import re
@@ -99,7 +100,20 @@ def create_app(
         timeout_seconds=settings.timeout_seconds,
         metrics=metrics,
     )
-    store = EventStore(settings.sqlite_path)
+    if settings.database_url:
+        from sqlalchemy.exc import SQLAlchemyError
+        from app.db import SQLAlchemyEventStore
+
+        store: Any = SQLAlchemyEventStore(
+            settings.database_url,
+            pool_size=settings.db_pool_size,
+            max_overflow=settings.db_max_overflow,
+            create_tables=settings.db_auto_create,
+        )
+        store_errors: tuple[type[Exception], ...] = (sqlite3.Error, SQLAlchemyError)
+    else:
+        store = EventStore(settings.sqlite_path)
+        store_errors = (sqlite3.Error,)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -110,6 +124,7 @@ def create_app(
                 await shared_http_client.aclose()
             if owns_redis and redis_client is not None:
                 await limiter.aclose()
+            store.close()
 
     app = FastAPI(
         title="ModelGate API Gateway",
@@ -160,9 +175,10 @@ def create_app(
 
     @app.get("/health/ready", tags=["health"])
     async def readiness():
+        event_store_ok = bool(store.available) and await asyncio.to_thread(store.ping)
         components: dict[str, bool] = {
             "providers": bool(registry),
-            "event_store": bool(store.available),
+            "event_store": event_store_ok,
         }
         if redis_client is not None:
             components["redis"] = await limiter.ping()
@@ -196,8 +212,8 @@ def create_app(
     @app.get("/admin/events", tags=["admin"])
     async def recent_events(limit: int = 20, _: str = Depends(authenticate)):
         try:
-            return {"events": store.recent(limit)}
-        except sqlite3.Error as exc:
+            return {"events": await asyncio.to_thread(store.recent, limit)}
+        except store_errors as exc:
             logger.error("event_query_failed", extra={"error_type": type(exc).__name__})
             raise HTTPException(status_code=503, detail="Event store unavailable") from exc
 
@@ -254,7 +270,8 @@ def create_app(
                 "status": status, "latency_ms": round(latency_ms, 3),
             })
             try:
-                store.record(
+                await asyncio.to_thread(
+                    store.record,
                     request_id=request_id,
                     provider=provider_name,
                     model=payload.model,
@@ -265,7 +282,7 @@ def create_app(
                     completion_tokens=completion_tokens,
                     error_type=None if status == "success" else "provider_error",
                 )
-            except sqlite3.Error as exc:
+            except store_errors as exc:
                 logger.error("event_write_failed", extra={
                     "request_id": request_id, "error_type": type(exc).__name__,
                 })
