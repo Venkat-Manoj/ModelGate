@@ -1,21 +1,21 @@
 # Build and Verification Record
 
-**Verification date:** 2026-12-05 (Asia/Calcutta)  
+**Verification date:** 2026-12-06 (Asia/Calcutta)  
 **Project:** ModelGate 0.1.0  
 **Scope:** Local engineering MVP using the mock provider and FastAPI `TestClient` / local Uvicorn only. No live upstream provider tests, Docker container runs, distributed coordination checks, or production deployments were executed.
 
 ## 1. Independent Windows Verification
 
-- **Environment:** Windows 11, **Python 3.13.13** (`.\.venv\Scripts\python.exe`).
-- **Command:** `.\.venv\Scripts\python.exe -m pytest -q`
-- **Outcome:** **25 passed, 0 failed**, with **2 dependency deprecation warnings** (`opentelemetry._logs` via FastAPI telemetry and `starlette.testclient` `httpx2` warning).
-- **Syntax Compilation:** `.\.venv\Scripts\python.exe -m compileall -q app tests scripts` — passed (`exit 0`).
+- **Environment:** Windows, **Python 3.13.13** (`python`).
+- **Command:** `python -m pytest -q`
+- **Outcome:** **33 passed, 0 failed, 0 skipped**. Pytest collected 11 tests in `tests/test_gateway.py` and 22 in `tests/test_hardening.py`.
+- **Syntax Compilation:** `python -m compileall -q app tests scripts` — passed (`exit 0`).
 - **Local Uvicorn Runtime Check (manually stopped after verification; not a deployment):**
   - Uvicorn started cleanly.
   - `GET /health/live` returned HTTP `200`.
   - `GET /docs` returned HTTP `200`.
   - OpenAPI schema loaded successfully.
-- **Automated Test Coverage (25 offline tests across `tests/test_gateway.py` and `tests/test_hardening.py`):**
+- **Automated Test Coverage (33 offline tests across `tests/test_gateway.py` and `tests/test_hardening.py`):**
   - Auth rejection (`401` missing/invalid key), constant-time comparison, and atomic concurrency rate limiting (`429` with `Retry-After`).
   - Schema bounds (`422` extra fields, empty messages, `>200,000` combined character limit) and `HTTP 501` rejection for `stream=true`.
   - Async timeouts, bounded retries (`HTTP 408/425/429/5xx` vs non-retryable `400`/invalid schema), single concurrent half-open circuit-breaker probe, and one-hop fallback routing.
@@ -25,7 +25,7 @@
 
 Attributed strictly to Codex's separate build/verification environment (not independently reproduced on Windows):
 
-- **Codex test progression:** Initial collection required installing `requirements-dev.txt` (`prometheus_client` missing initially); unmodified baseline passed **11**, and final suite after hardening passed **25**.
+- **Codex test progression:** Earlier snapshots recorded 11 baseline tests and 25 tests after hardening. Those counts are superseded by the latest **33 passed** result in Section 1 for the referenced feature branch.
 - **Codex local mock load run (`scripts/load_test.py`):** Executed against local Uvicorn (`mock` provider, temporary local key, `10,000` req/min rate limit, local SQLite):
 
 | Measure | Codex Observed Result |
