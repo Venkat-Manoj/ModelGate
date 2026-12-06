@@ -20,6 +20,8 @@ class ChatCompletionRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_total_content(self) -> "ChatCompletionRequest":
+        if "/" in self.model and not self.model.split("/", 1)[1].strip():
+            raise ValueError("Model identifier after provider prefix must not be empty")
         if sum(len(message.content) for message in self.messages) > 200_000:
             raise ValueError("Combined message content must not exceed 200000 characters")
         return self

@@ -1,6 +1,6 @@
 [project]
 name = "modelgate"
-version = "0.1.0"
+version = "0.2.0"
 description = "A production-minded, observable AI chat-completion gateway"
 requires-python = ">=3.11"
 
@@ -8,6 +8,10 @@ requires-python = ">=3.11"
 pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "infra: tests requiring live external PostgreSQL/Redis infrastructure or multi-worker subprocesses",
+    "live_provider: opt-in integration tests calling a real OpenAI-compatible endpoint (requires RUN_LIVE_PROVIDER_TESTS=1)",
+]
 
 [tool.ruff]
 line-length = 100

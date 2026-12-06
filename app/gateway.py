@@ -4,10 +4,57 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
+from typing import Any
+
 from app.schemas import ChatMessage
 from app.providers.mock import estimate_tokens
 
+try:
+    from redis.exceptions import RedisError
+except ImportError:  # pragma: no cover - optional dependency fallback
+    class RedisError(Exception):
+        pass
+
 logger = logging.getLogger("modelgate.gateway")
+
+_CIRCUIT_ALLOW_LUA = """
+local opened_at = redis.call("HGET", KEYS[1], "opened_at")
+if not opened_at or opened_at == "" then
+    return 1
+end
+local now = tonumber(ARGV[1])
+local recovery = tonumber(ARGV[2])
+local probe_ttl = tonumber(ARGV[3])
+if (now - tonumber(opened_at)) < recovery then
+    return 0
+end
+local probe_until = redis.call("HGET", KEYS[1], "probe_until")
+if probe_until and probe_until ~= "" and tonumber(probe_until) > now then
+    return 0
+end
+redis.call("HSET", KEYS[1], "probe_until", tostring(now + probe_ttl))
+redis.call("EXPIRE", KEYS[1], math.max(math.floor(recovery * 10), 3600))
+return 1
+"""
+
+_CIRCUIT_FAILURE_LUA = """
+local failures = redis.call("HINCRBY", KEYS[1], "failures", 1)
+local now = tonumber(ARGV[1])
+local threshold = tonumber(ARGV[2])
+local ttl = tonumber(ARGV[3])
+local probe_until = redis.call("HGET", KEYS[1], "probe_until")
+if (probe_until and probe_until ~= "") or failures >= threshold then
+    redis.call("HSET", KEYS[1], "opened_at", tostring(now))
+    redis.call("HDEL", KEYS[1], "probe_until")
+end
+redis.call("EXPIRE", KEYS[1], ttl)
+return failures
+"""
+
+_CIRCUIT_SUCCESS_LUA = """
+redis.call("DEL", KEYS[1])
+return 1
+"""
 
 
 class ProviderUnavailable(RuntimeError):
@@ -68,6 +115,110 @@ class CircuitBreaker:
             result[name] = {"state": circuit_state, "consecutive_failures": state.failures}
         return result
 
+    async def snapshot_async(self) -> dict[str, dict]:
+        return self.snapshot()
+
+
+class RedisCircuitBreaker:
+    """Multi-worker distributed circuit breaker backed by Redis hashes and atomic Lua transitions."""
+
+    def __init__(
+        self,
+        *,
+        redis_client: Any,
+        failure_threshold: int,
+        recovery_seconds: int,
+        key_prefix: str = "modelgate",
+        probe_ttl_seconds: float = 10.0,
+        providers: tuple[str, ...] = (),
+    ):
+        self.redis = redis_client
+        self.failure_threshold = failure_threshold
+        self.recovery_seconds = recovery_seconds
+        self.key_prefix = key_prefix
+        self.probe_ttl_seconds = max(probe_ttl_seconds, 1.0)
+        self.providers = providers
+        self._fallback = CircuitBreaker(
+            failure_threshold=failure_threshold,
+            recovery_seconds=recovery_seconds,
+        )
+
+    def _key(self, provider: str) -> str:
+        return f"{self.key_prefix}:circuit:{provider}"
+
+    async def allow(self, provider: str) -> bool:
+        now = time.time()
+        try:
+            allowed = await self.redis.eval(
+                _CIRCUIT_ALLOW_LUA,
+                1,
+                self._key(provider),
+                f"{now:.6f}",
+                str(self.recovery_seconds),
+                f"{self.probe_ttl_seconds:.6f}",
+            )
+            return bool(int(allowed))
+        except (RedisError, OSError, TimeoutError, ValueError, TypeError) as exc:
+            logger.warning("redis_circuit_allow_error", extra={"provider": provider, "error_type": type(exc).__name__})
+            return await self._fallback.allow(provider)
+
+    async def success(self, provider: str) -> None:
+        try:
+            await self.redis.eval(_CIRCUIT_SUCCESS_LUA, 1, self._key(provider))
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.warning("redis_circuit_success_error", extra={"provider": provider, "error_type": type(exc).__name__})
+            await self._fallback.success(provider)
+
+    async def failure(self, provider: str) -> None:
+        now = time.time()
+        ttl = max(self.recovery_seconds * 10, 3600)
+        try:
+            await self.redis.eval(
+                _CIRCUIT_FAILURE_LUA,
+                1,
+                self._key(provider),
+                f"{now:.6f}",
+                str(self.failure_threshold),
+                str(ttl),
+            )
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.warning("redis_circuit_failure_error", extra={"provider": provider, "error_type": type(exc).__name__})
+            await self._fallback.failure(provider)
+
+    async def snapshot_async(self, providers: list[str] | tuple[str, ...] | None = None) -> dict[str, dict]:
+        names = list(providers or self.providers)
+        now = time.time()
+        result: dict[str, dict] = {}
+        try:
+            for name in names:
+                raw = await self.redis.hgetall(self._key(name))
+                if not raw:
+                    continue
+                decoded = {
+                    (k.decode() if isinstance(k, bytes) else k): (
+                        v.decode() if isinstance(v, bytes) else v
+                    )
+                    for k, v in raw.items()
+                }
+                failures = int(decoded.get("failures", 0))
+                opened_at_raw = decoded.get("opened_at")
+                probe_until_raw = decoded.get("probe_until")
+                if not opened_at_raw:
+                    circuit_state = "closed"
+                elif probe_until_raw and float(probe_until_raw) > now:
+                    circuit_state = "half_open_probe"
+                elif now - float(opened_at_raw) >= self.recovery_seconds:
+                    circuit_state = "half_open_available"
+                else:
+                    circuit_state = "open"
+                result[name] = {"state": circuit_state, "consecutive_failures": failures}
+            return result
+        except (RedisError, OSError, TimeoutError, ValueError, TypeError):
+            return await self._fallback.snapshot_async()
+
+    def snapshot(self) -> dict[str, dict]:
+        return self._fallback.snapshot()
+
 
 class ModelGateway:
     def __init__(self, *, providers: dict, primary_provider: str, fallback_provider: str | None,
@@ -95,6 +246,8 @@ class ModelGateway:
         if provider is None:
             raise ProviderUnavailable(f"Provider '{provider_name}' is not configured")
         if not await self.circuit.allow(provider_name):
+            if self.metrics:
+                self.metrics.circuit_open.labels(provider=provider_name).set(1)
             raise ProviderUnavailable(f"Provider '{provider_name}' circuit is open")
 
         last_error: Exception | None = None
@@ -128,6 +281,7 @@ class ModelGateway:
                 result["created"] = created
                 await self.circuit.success(provider_name)
                 if self.metrics:
+                    self.metrics.circuit_open.labels(provider=provider_name).set(0)
                     self.metrics.provider_calls.labels(provider=provider_name, outcome="success").inc()
                     self.metrics.provider_latency.labels(provider=provider_name).observe(time.perf_counter() - started)
                 return result
@@ -146,9 +300,21 @@ class ModelGateway:
                 if getattr(exc, "retryable", True) is False:
                     break
                 if attempt < self.max_retries:
-                    await asyncio.sleep(self.retry_backoff_ms / 1000 * (attempt + 1))
+                    if self.metrics:
+                        self.metrics.provider_retries.labels(provider=provider_name).inc()
+                    backoff = (self.retry_backoff_ms / 1000) * (attempt + 1)
+                    retry_after = getattr(exc, "retry_after", None)
+                    if isinstance(retry_after, (int, float)) and retry_after > backoff:
+                        backoff = float(retry_after)
+                    if backoff > 0:
+                        await asyncio.sleep(backoff)
         # Count one failed provider request after its retry budget is exhausted.
         await self.circuit.failure(provider_name)
+        if self.metrics:
+            snapshot = await self.circuit.snapshot_async()
+            state_info = snapshot.get(provider_name, {})
+            if state_info.get("state") in {"open", "half_open_available"}:
+                self.metrics.circuit_open.labels(provider=provider_name).set(1)
         raise ProviderUnavailable(f"Provider '{provider_name}' failed: {type(last_error).__name__}") from last_error
 
     async def complete(self, *, model: str, messages: list[ChatMessage], temperature: float,
@@ -163,6 +329,10 @@ class ModelGateway:
         except ProviderUnavailable:
             if not self.fallback_provider or self.fallback_provider == primary:
                 raise
+            if self.metrics:
+                self.metrics.fallback_calls.labels(
+                    from_provider=primary, to_provider=self.fallback_provider
+                ).inc()
             result = await self._call_provider(
                 self.fallback_provider, model=upstream_model, messages=messages,
                 temperature=temperature, max_tokens=max_tokens,

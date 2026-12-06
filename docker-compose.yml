@@ -1,13 +1,60 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-modelgate}
+      POSTGRES_USER: ${POSTGRES_USER:-modelgate}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-modelgate-local-dev-password}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-modelgate} -d ${POSTGRES_DB:-modelgate}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
   modelgate:
     build: .
     ports:
       - "127.0.0.1:8000:8000"
     env_file:
-      - .env
+      - path: .env
+        required: false
+    environment:
+      MODEL_GATEWAY_ENV: ${MODEL_GATEWAY_ENV:-development}
+      MODEL_GATEWAY_API_KEYS: ${MODEL_GATEWAY_API_KEYS:-dev-key-local-only}
+      MODEL_GATEWAY_PRIMARY_PROVIDER: ${MODEL_GATEWAY_PRIMARY_PROVIDER:-mock}
+      MODEL_GATEWAY_DATABASE_URL: ${MODEL_GATEWAY_DATABASE_URL:-postgresql+psycopg://modelgate:modelgate-local-dev-password@postgres:5432/modelgate}
+      MODEL_GATEWAY_REDIS_URL: ${MODEL_GATEWAY_REDIS_URL:-redis://redis:6379/0}
+      MODEL_GATEWAY_DB_AUTO_CREATE: "false"
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command:
+      - sh
+      - -c
+      - alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $${PORT:-8000} --workers $${UVICORN_WORKERS:-2}
     volumes:
       - modelgate-data:/app/data
     restart: unless-stopped
 
 volumes:
   modelgate-data:
+  postgres-data:
+  redis-data:
