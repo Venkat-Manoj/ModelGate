@@ -6,7 +6,9 @@ import re
 import sqlite3
 import time
 import uuid
+from contextlib import asynccontextmanager
 from typing import Annotated
+import httpx
 from fastapi import FastAPI, Header, HTTPException, Request, Depends, Response
 
 from app.config import Settings
@@ -27,11 +29,17 @@ def create_app(settings: Settings | None = None, providers: dict | None = None) 
     configure_logging()
     settings = settings or Settings.from_env()
     registry = providers if providers is not None else {"mock": MockProvider()}
+    shared_http_client: httpx.AsyncClient | None = None
     if providers is None and settings.openai_base_url and settings.openai_api_key:
+        shared_http_client = httpx.AsyncClient(
+            timeout=settings.timeout_seconds,
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+        )
         registry["openai_compatible"] = OpenAICompatibleProvider(
             base_url=settings.openai_base_url,
             api_key=settings.openai_api_key,
             timeout_seconds=settings.timeout_seconds,
+            client=shared_http_client,
         )
 
     breaker = CircuitBreaker(
@@ -55,10 +63,19 @@ def create_app(settings: Settings | None = None, providers: dict | None = None) 
     )
     store = EventStore(settings.sqlite_path)
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            if shared_http_client is not None:
+                await shared_http_client.aclose()
+
     app = FastAPI(
         title="ModelGate API Gateway",
         description="A small, observable gateway for chat-completion providers.",
-        version="0.1.0",
+        version="0.2.0",
+        lifespan=lifespan,
     )
     app.state.gateway = gateway
     app.state.providers = registry

@@ -146,7 +146,12 @@ class ModelGateway:
                 if getattr(exc, "retryable", True) is False:
                     break
                 if attempt < self.max_retries:
-                    await asyncio.sleep(self.retry_backoff_ms / 1000 * (attempt + 1))
+                    backoff = (self.retry_backoff_ms / 1000) * (attempt + 1)
+                    retry_after = getattr(exc, "retry_after", None)
+                    if isinstance(retry_after, (int, float)) and retry_after > backoff:
+                        backoff = float(retry_after)
+                    if backoff > 0:
+                        await asyncio.sleep(backoff)
         # Count one failed provider request after its retry budget is exhausted.
         await self.circuit.failure(provider_name)
         raise ProviderUnavailable(f"Provider '{provider_name}' failed: {type(last_error).__name__}") from last_error
