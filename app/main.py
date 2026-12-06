@@ -7,17 +7,21 @@ import sqlite3
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import Annotated
+from typing import Annotated, Any
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request, Depends, Response
 
 from app.config import Settings
-from app.gateway import CircuitBreaker, ModelGateway, ProviderUnavailable
+from app.gateway import CircuitBreaker, ModelGateway, ProviderUnavailable, RedisCircuitBreaker
 from app.metrics import GatewayMetrics
 from app.logging_config import configure_logging
 from app.providers.mock import MockProvider
 from app.providers.openai_compatible import OpenAICompatibleProvider
-from app.rate_limit import FixedWindowRateLimiter
+from app.rate_limit import (
+    FixedWindowRateLimiter,
+    RateLimiterUnavailable,
+    RedisFixedWindowRateLimiter,
+)
 from app.schemas import ChatCompletionRequest, ChatCompletionResponse, ChatChoice, ChatMessage, Usage
 from app.storage import EventStore
 
@@ -25,7 +29,11 @@ logger = logging.getLogger("modelgate.api")
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
-def create_app(settings: Settings | None = None, providers: dict | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    providers: dict | None = None,
+    redis_client: Any = None,
+) -> FastAPI:
     configure_logging()
     settings = settings or Settings.from_env()
     registry = providers if providers is not None else {"mock": MockProvider()}
@@ -42,10 +50,44 @@ def create_app(settings: Settings | None = None, providers: dict | None = None) 
             client=shared_http_client,
         )
 
-    breaker = CircuitBreaker(
-        failure_threshold=settings.circuit_failure_threshold,
-        recovery_seconds=settings.circuit_recovery_seconds,
-    )
+    owns_redis = False
+    if redis_client is None and settings.redis_url:
+        import redis.asyncio as aioredis
+
+        redis_client = aioredis.from_url(
+            settings.redis_url,
+            decode_responses=True,
+            socket_timeout=2.0,
+            socket_connect_timeout=2.0,
+        )
+        owns_redis = True
+
+    if redis_client is not None:
+        breaker: CircuitBreaker | RedisCircuitBreaker = RedisCircuitBreaker(
+            redis_client=redis_client,
+            failure_threshold=settings.circuit_failure_threshold,
+            recovery_seconds=settings.circuit_recovery_seconds,
+            key_prefix=settings.redis_key_prefix,
+            probe_ttl_seconds=max(settings.timeout_seconds + 2.0, 5.0),
+            providers=tuple(sorted(registry.keys())),
+        )
+        limiter: FixedWindowRateLimiter | RedisFixedWindowRateLimiter = RedisFixedWindowRateLimiter(
+            redis_client=redis_client,
+            limit=settings.rate_limit_requests,
+            window_seconds=settings.rate_limit_window_seconds,
+            key_prefix=settings.redis_key_prefix,
+            fail_open=settings.redis_fail_open,
+        )
+    else:
+        breaker = CircuitBreaker(
+            failure_threshold=settings.circuit_failure_threshold,
+            recovery_seconds=settings.circuit_recovery_seconds,
+        )
+        limiter = FixedWindowRateLimiter(
+            limit=settings.rate_limit_requests,
+            window_seconds=settings.rate_limit_window_seconds,
+        )
+
     metrics = GatewayMetrics()
     gateway = ModelGateway(
         providers=registry,
@@ -57,10 +99,6 @@ def create_app(settings: Settings | None = None, providers: dict | None = None) 
         timeout_seconds=settings.timeout_seconds,
         metrics=metrics,
     )
-    limiter = FixedWindowRateLimiter(
-        limit=settings.rate_limit_requests,
-        window_seconds=settings.rate_limit_window_seconds,
-    )
     store = EventStore(settings.sqlite_path)
 
     @asynccontextmanager
@@ -70,6 +108,8 @@ def create_app(settings: Settings | None = None, providers: dict | None = None) 
         finally:
             if shared_http_client is not None:
                 await shared_http_client.aclose()
+            if owns_redis and redis_client is not None:
+                await limiter.aclose()
 
     app = FastAPI(
         title="ModelGate API Gateway",
@@ -102,7 +142,10 @@ def create_app(settings: Settings | None = None, providers: dict | None = None) 
             valid |= hmac.compare_digest(supplied, candidate)
         if not valid:
             raise HTTPException(status_code=401, detail="Invalid API key")
-        allowed, retry_after = await limiter.check(supplied)
+        try:
+            allowed, retry_after = await limiter.check(supplied)
+        except RateLimiterUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         if not allowed:
             raise HTTPException(
                 status_code=429,
@@ -117,10 +160,12 @@ def create_app(settings: Settings | None = None, providers: dict | None = None) 
 
     @app.get("/health/ready", tags=["health"])
     async def readiness():
-        components = {
+        components: dict[str, bool] = {
             "providers": bool(registry),
             "event_store": bool(store.available),
         }
+        if redis_client is not None:
+            components["redis"] = await limiter.ping()
         if not all(components.values()):
             raise HTTPException(
                 status_code=503,
@@ -146,7 +191,7 @@ def create_app(settings: Settings | None = None, providers: dict | None = None) 
 
     @app.get("/admin/providers", tags=["admin"])
     async def provider_status(_: str = Depends(authenticate)):
-        return {"configured": sorted(registry.keys()), "circuits": breaker.snapshot()}
+        return {"configured": sorted(registry.keys()), "circuits": await breaker.snapshot_async()}
 
     @app.get("/admin/events", tags=["admin"])
     async def recent_events(limit: int = 20, _: str = Depends(authenticate)):

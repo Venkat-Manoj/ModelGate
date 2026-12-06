@@ -26,6 +26,18 @@ def _float(name: str, default: float, minimum: float) -> float:
     return value
 
 
+def _bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    cleaned = raw.strip().lower()
+    if cleaned in {"1", "true", "yes", "on"}:
+        return True
+    if cleaned in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be a boolean")
+
+
 @dataclass(frozen=True)
 class Settings:
     api_keys: tuple[str, ...]
@@ -42,6 +54,9 @@ class Settings:
     circuit_failure_threshold: int
     circuit_recovery_seconds: int
     environment: str = "development"
+    redis_url: str | None = None
+    redis_key_prefix: str = "modelgate"
+    redis_fail_open: bool = True
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -73,6 +88,8 @@ class Settings:
             raise ValueError("MODEL_GATEWAY_FALLBACK_PROVIDER must differ from the primary provider")
         base_url = os.getenv("OPENAI_COMPAT_BASE_URL", "").strip() or None
         api_key = os.getenv("OPENAI_COMPAT_API_KEY", "").strip() or None
+        redis_url = os.getenv("MODEL_GATEWAY_REDIS_URL", os.getenv("REDIS_URL", "")).strip() or None
+        redis_key_prefix = os.getenv("MODEL_GATEWAY_REDIS_KEY_PREFIX", "modelgate").strip() or "modelgate"
         return cls(
             environment=environment,
             api_keys=keys,
@@ -88,4 +105,7 @@ class Settings:
             openai_api_key=api_key,
             circuit_failure_threshold=_int("MODEL_GATEWAY_CIRCUIT_FAILURE_THRESHOLD", 3),
             circuit_recovery_seconds=_int("MODEL_GATEWAY_CIRCUIT_RECOVERY_SECONDS", 20),
+            redis_url=redis_url,
+            redis_key_prefix=redis_key_prefix,
+            redis_fail_open=_bool("MODEL_GATEWAY_REDIS_FAIL_OPEN", True),
         )
