@@ -2,204 +2,135 @@
 
 [![CI](https://github.com/Venkat-Manoj/ModelGate/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Venkat-Manoj/ModelGate/actions/workflows/ci.yml)
 
-ModelGate is a FastAPI-based AI API Gateway exposing an OpenAI-style chat-completions API with provider routing, bounded retries, per-call timeouts, concurrency-safe circuit breaking, fallback routing, constant-time API-key authentication, per-key rate limiting, Prometheus observability, and SQLite audit metadata logging. It is a local engineering MVP, not a production or cloud deployment.
+ModelGate is a FastAPI-based AI API Gateway exposing an OpenAI-style `/v1/chat/completions` API with model routing, bounded retries, per-call timeouts, circuit breaking, one-hop fallback, constant-time bearer/SHA-256 API-key authentication, rate limiting, Prometheus observability, and SQLite or PostgreSQL + Alembic audit metadata persistence.
+
+It supports both single-node local execution (in-memory rate limit/breaker + SQLite) and multi-worker distributed infrastructure (shared Redis coordination + pooled PostgreSQL persistence). Live cloud deployment and live paid upstream LLM calls are not automatically executed without explicit credentials and approval.
 
 ## Architecture
 
 ```text
-Client -> FastAPI (request ID middleware, bearer auth, validation, fixed-window rate limit)
-       -> ModelGateway (model routing, async timeout, bounded retries, circuit breaker, 1-hop fallback)
-       -> MockProvider | OpenAICompatibleProvider
-       -> SQLite prompt-hash event metadata + Prometheus /metrics
+Client -> FastAPI (X-Request-ID, security headers, optional CORS allowlist)
+       -> Constant-time Bearer Auth (user/admin RBAC + raw or sha256:<hex> key rotation)
+       -> Rate Limiter (FixedWindowRateLimiter OR atomic Redis Lua RedisFixedWindowRateLimiter)
+       -> ModelGateway (routing, timeout, bounded retries, CircuitBreaker/RedisCircuitBreaker, 1-hop fallback)
+       -> MockProvider | OpenAICompatibleProvider (shared lifespan HTTPX client)
+       -> Prometheus /metrics + Audit Store (SQLite EventStore OR SQLAlchemy PostgreSQL + Alembic)
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for request lifecycle, reliability policy details, privacy boundaries, and single-process scaling limits.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed request lifecycle, distributed Redis Lua coordination, PostgreSQL migration workflow, and security guarantees.
 
 ## Major Features
 
-- OpenAI-style `POST /v1/chat/completions`, `GET /v1/models`, and explicit `HTTP 501` rejection for unsupported streaming requests (`stream=true`).
-- Deterministic local mock provider (`mock`) and optional OpenAI-compatible async HTTP upstream adapter (`openai/<upstream-model-name>`).
-- Per-provider async timeout (`MODEL_GATEWAY_TIMEOUT_SECONDS`), bounded retries (`MODEL_GATEWAY_MAX_RETRIES`) with early termination on non-retryable `4xx` / invalid-schema responses, and a circuit breaker allowing a single concurrent half-open recovery probe.
-- Optional one-hop fallback to a distinct configured provider without recursion.
-- Constant-time bearer API-key checks (`hmac.compare_digest`) and atomic async fixed-window rate limiting returning `HTTP 429` with `Retry-After`.
-- Request correlation IDs (`X-Request-ID`), sanitized JSON logging excluding prompts and secrets, Prometheus metrics (`/metrics`), and health/admin endpoints (`/health/live`, `/health/ready`, `/admin/providers`, `/admin/events`).
-- Privacy-conscious SQLite audit log recording metadata and SHA-256 prompt hashes (never raw prompts or completions) with graceful degradation on DB errors.
+- **OpenAI-Compatible Gateway API:** `POST /v1/chat/completions`, `GET /v1/models`, and explicit `HTTP 501` for unsupported streaming (`stream=true`).
+- **Hardened Upstream Adapter:** `MockProvider` (`mock`) and `OpenAICompatibleProvider` (`openai/<model>`) with shared HTTPX connection pooling, error classification (`401`/`403`/`400`/`404`/`422` & malformed schemas fail fast; `408`/`425`/`429`/`5xx` and timeouts retry cleanly), `Retry-After` awareness, and fallback token estimation when upstream omits usage.
+- **Distributed Multi-Worker State (Optional Redis + PostgreSQL):**
+  - Atomic Redis fixed-window rate limiter (`RedisFixedWindowRateLimiter`) storing only hashed key digests, with configurable `fail_open` vs `fail_closed` (`503`) policy.
+  - Distributed Redis circuit breaker (`RedisCircuitBreaker`) with leased half-open recovery probes (`probe_until`) to prevent deadlocked probes if a worker crashes.
+  - Pooled SQLAlchemy 2.0 audit store (`SQLAlchemyEventStore`) + `alembic` migrations (`alembic/versions/0001_create_request_events.py`) supporting PostgreSQL (`psycopg` v3) and SQLite.
+- **Production Security & Observability:**
+  - Separate optional admin keys (`MODEL_GATEWAY_ADMIN_API_KEYS`), comma-separated multi-key rotation, `sha256:<hex>` hashed keys, optional bearer protection for `/metrics` (`MODEL_GATEWAY_METRICS_TOKEN`), strict CORS allowlist (`MODEL_GATEWAY_CORS_ORIGINS`), and response hardening headers (`nosniff`, `no-store`, `no-referrer`).
+  - Prometheus metrics covering requests, latency histograms, provider attempts/latencies, retries (`modelgate_provider_retries_total`), fallbacks (`modelgate_fallback_calls_total`), rate-limit rejections (`modelgate_rate_limit_rejections_total`), and circuit state (`modelgate_circuit_open`).
 
 ## Tech Stack
 
-- **API & Validation:** Python 3.11+ (verified on Python 3.13.13), FastAPI, Uvicorn, Pydantic v2
-- **HTTP Adapter & Load Tooling:** HTTPX (async)
-- **Observability & Persistence:** `prometheus-client`, SQLite (`sqlite3`)
-- **Testing & CI:** Pytest, FastAPI `TestClient`, GitHub Actions (`ci.yml`)
-- **Container Configuration (unverified runtime):** Docker & Docker Compose (`Dockerfile`, `docker-compose.yml`)
+- **API & Validation:** Python 3.11+ (verified on Python 3.13.13 and CI 3.11/3.13), FastAPI, Uvicorn, Pydantic v2
+- **HTTP Client:** HTTPX (async, shared lifespan pool)
+- **Distributed State & Persistence:** `redis` (asyncio + Lua), SQLAlchemy 2.0, Alembic, `psycopg[binary]` (PostgreSQL), SQLite (`sqlite3`)
+- **Observability & Testing:** `prometheus-client`, Pytest, FastAPI `TestClient`
+- **Containers & CI:** Docker, Docker Compose (PostgreSQL 16 + Redis 7 + 2 Uvicorn workers), GitHub Actions (`offline-tests`, `infra-integration`, `docker-verify`)
 
-## Windows Installation and Setup
+## Installation and Local Setup
 
-Python 3.11 or later is required (verified locally on Windows 11 with **Python 3.13.13**).
-
-### Windows PowerShell
+### Windows PowerShell (Single-Node SQLite Mode)
 
 ```powershell
 cd path\to\ModelGate
 py -3.13 -m venv .venv
-.\.venv\Scripts\Activate.ps1
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 Copy-Item .env.example .env
-```
-
-Edit `.env` and replace `MODEL_GATEWAY_API_KEYS` with a long random secret. Then start the local server:
-
-```powershell
+# Edit .env and set MODEL_GATEWAY_API_KEYS
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --env-file .env
 ```
 
-Verify locally in a browser or HTTP client:
+> **Windows Note:** On Windows environments with strict Application Control policies blocking third-party unsigned `.pyd` extensions in global Conda (`SQLAlchemy 2.1.x` `_collections_cy`), create a local `.venv` and install pure-Python SQLAlchemy 2.0 (`.\.venv\Scripts\python.exe -m pip install --no-binary sqlalchemy -r requirements-dev.txt`).
 
-- Liveness: `http://127.0.0.1:8000/health/live` (process check)
-- Readiness: `http://127.0.0.1:8000/health/ready` (requires a provider and available event store)
-- Swagger UI & OpenAPI schema: `http://127.0.0.1:8000/docs` and `http://127.0.0.1:8000/openapi.json`
+### Docker Compose (Multi-Worker + PostgreSQL 16 + Redis 7)
 
-### Linux / macOS
+`docker-compose.yml` provisions `postgres:16-alpine` (with healthcheck), `redis:7-alpine` (with healthcheck), runs `alembic upgrade head`, and starts `modelgate` as non-root `appuser` (`uid 10001`) with `UVICORN_WORKERS=2`:
 
 ```bash
-cd path/to/ModelGate
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements-dev.txt
 cp .env.example .env
-# Set MODEL_GATEWAY_API_KEYS in .env to a long random secret
-python -m uvicorn app.main:app --reload --env-file .env
-```
-
-## Production configuration
-
-For hosted deployments set `MODEL_GATEWAY_ENV=production` and supply
-`MODEL_GATEWAY_API_KEYS` through the host's secret manager. Production startup
-rejects missing and known placeholder keys. Never commit `.env`.
-
-## Environment Configuration
-
-All variables can be configured via `.env` (see [.env.example](.env.example); keep `.env` out of version control):
-
-| Variable | Default | Purpose |
-|---|---:|---|
-| `MODEL_GATEWAY_ENV` | `development` | One of `development`, `test`, or `production`; production rejects missing and known placeholder API keys |
-| `MODEL_GATEWAY_API_KEYS` | local dev key in development only | Comma-separated accepted bearer keys; each production key must be at least 32 characters and provided as a host secret |
-| `MODEL_GATEWAY_PRIMARY_PROVIDER` | `mock` | Default provider for unprefixed model IDs |
-| `MODEL_GATEWAY_FALLBACK_PROVIDER` | empty | Optional distinct fallback adapter name |
-| `MODEL_GATEWAY_MAX_RETRIES` | `1` | Retries after initial provider call failure |
-| `MODEL_GATEWAY_RETRY_BACKOFF_MS` | `150` | Linear retry backoff multiplier in milliseconds |
-| `MODEL_GATEWAY_TIMEOUT_SECONDS` | `20` | Per-provider-call timeout in seconds |
-| `MODEL_GATEWAY_RATE_LIMIT_REQUESTS` | `30` | Requests allowed per fixed window and API key |
-| `MODEL_GATEWAY_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed-window duration in seconds |
-| `MODEL_GATEWAY_SQLITE_PATH` | `./data/modelgate.db` | Local SQLite audit event store path |
-| `MODEL_GATEWAY_CIRCUIT_FAILURE_THRESHOLD` | `3` | Consecutive failed calls before opening the circuit |
-| `MODEL_GATEWAY_CIRCUIT_RECOVERY_SECONDS` | `20` | Cooldown before allowing one half-open probe |
-| `OPENAI_COMPAT_BASE_URL` | empty | Optional upstream base URL (including `/v1` if required) |
-| `OPENAI_COMPAT_API_KEY` | empty | Optional upstream bearer key; keep out of Git |
-
-No external provider calls are made by the test suite or CI workflow.
-
-## API Examples and Endpoints
-
-PowerShell request against the local mock route:
-
-```powershell
-$headers = @{ Authorization = "Bearer your-configured-key" }
-$body = @{
-  model = "mock"
-  messages = @(@{ role = "user"; content = "Explain database indexes." })
-  temperature = 0.2
-  max_tokens = 256
-} | ConvertTo-Json -Depth 5
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/v1/chat/completions" `
-  -Headers $headers -ContentType "application/json" -Body $body
-```
-
-| Method | Route | Authentication | Use |
-|---|---|---|---|
-| `GET` | `/health/live` | none | Process liveness |
-| `GET` | `/health/ready` | none | Configured provider and event-store availability (no upstream probe) |
-| `GET` | `/metrics` | none | Prometheus exposition; restrict at the network layer |
-| `GET` | `/v1/models` | bearer key | Advertised model routes |
-| `POST` | `/v1/chat/completions` | bearer key | OpenAI-style chat completion (`provider` & `request_id` included) |
-| `GET` | `/admin/providers` | bearer key | Configured adapters and circuit breaker snapshots |
-| `GET` | `/admin/events?limit=20` | bearer key | Recent SQLite event metadata (`limit` clamped 1–100) |
-
-## Testing Instructions
-
-Run the offline unit test suite and syntax checks (no API keys or external network calls required):
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-.\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\python.exe -m compileall -q app tests scripts
-```
-
-**Independent Windows verification (Python 3.13.13):**
-- `python -m pytest -q`: **33 passed, 0 failed**.
-- `.\.venv\Scripts\python.exe -m compileall -q app tests scripts`: passed.
-- Local Uvicorn check (stopped manually afterward; not a deployment): `GET /health/live` HTTP `200`, `GET /docs` HTTP `200`, OpenAPI schema loaded successfully.
-
-## Local Mock Load Testing
-
-To run the repeatable local mock-provider benchmark (`scripts/load_test.py`) with a dedicated local key and elevated rate limit (`MODEL_GATEWAY_RATE_LIMIT_REQUESTS=10000`) against a running Uvicorn server:
-
-```powershell
-.\.venv\Scripts\python.exe scripts/load_test.py --api-key load-test-key --requests 200 --concurrency 20
-```
-
-**Local Windows mock-provider measurements** (Python 3.13.13, Uvicorn loopback, 200 requests per run, SQLite in a temporary directory, no external provider):
-
-| Concurrency | Throughput | Average latency | p50 | p95 | p99 | Errors |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 171.23 req/s | 5.83 ms | 5.56 ms | 8.63 ms | 13.41 ms | 0/200 |
-| 5 | 218.41 req/s | 22.36 ms | 21.24 ms | 31.90 ms | 64.14 ms | 0/200 |
-| 20 | 211.73 req/s | 90.54 ms | 91.34 ms | 111.77 ms | 114.14 ms | 0/200 |
-
-One local Windows run per concurrency, against loopback Uvicorn using the mock provider and SQLite in a fresh temporary directory. These short runs are descriptive local measurements, not real-provider or production capacity results. To reproduce, run the server with `MODEL_GATEWAY_PRIMARY_PROVIDER=mock`, a temporary SQLite path, and a rate limit above 200, then run `scripts/load_test.py` with `--requests 200` at each concurrency.
-
-## Docker Instructions and Limitations
-
-`Dockerfile` and `docker-compose.yml` define a non-root container (`appuser`), a `/health/live` health check, localhost port binding (`127.0.0.1:8000:8000`), an external `.env` file, and a persistent volume for SQLite:
-
-```powershell
-Copy-Item .env.example .env
-# Edit .env and set MODEL_GATEWAY_API_KEYS to a long random value.
+# Edit secrets in .env (for production, set >=32-char random keys)
 docker compose up --build
 ```
 
-**Docker verification limitation:** Docker was not installed or available on `PATH` during verification, so **no Docker image build or container startup test has been executed or verified**.
+For standalone single-container SQLite mode without Postgres/Redis:
 
-## Optional Render deployment
+```bash
+docker build -t modelgate:local .
+docker run --rm -p 127.0.0.1:8000:8000 \
+  -e MODEL_GATEWAY_ENV=production \
+  -e MODEL_GATEWAY_API_KEYS=replace-with-32-plus-char-random-secret \
+  modelgate:local
+```
 
-`render.yaml` is a Blueprint template for a no-cost hobby deployment. To deploy,
-push this branch and create a Render Blueprint from the repository, provide
-`MODEL_GATEWAY_API_KEYS` as a secret when prompted, review the service plan, then
-start the deployment from the Render dashboard. No service is created by this
-repository change. After deployment, verify `/health/live`, `/health/ready`,
-`/metrics`, and one authenticated mock completion. Roll back by selecting the
-previous successful deploy in Render's dashboard.
+## Environment Configuration
 
-The free service sleeps when idle and has an ephemeral filesystem. This template
-stores SQLite under `/tmp`, so audit events are disposable across restarts or
-deploys. It is a public demonstration configuration, not appropriate for durable
-audit retention or production workloads. Render documents free services as
-intended for testing and hobby projects, not production
-([free service limitations](https://render.com/docs/free)).
+See [.env.example](.env.example) for the full list of variables:
 
-## Security Considerations
+| Variable | Default | Purpose |
+|---|---|---|
+| `MODEL_GATEWAY_ENV` | `development` | `development`, `test`, or `production` (enforces non-placeholder keys `>=32` chars & forbids CORS `*`) |
+| `MODEL_GATEWAY_API_KEYS` | dev key in `development` | Comma-separated raw keys or `sha256:<hex>` digests |
+| `MODEL_GATEWAY_ADMIN_API_KEYS` | empty | Optional dedicated keys required for `/admin/*` (user keys receive `403` when set) |
+| `MODEL_GATEWAY_METRICS_TOKEN` | empty | Optional bearer token restricting `GET /metrics` |
+| `MODEL_GATEWAY_CORS_ORIGINS` | empty | Comma-separated CORS origin allowlist |
+| `MODEL_GATEWAY_PRIMARY_PROVIDER` | `mock` | Default provider for unprefixed model IDs |
+| `MODEL_GATEWAY_FALLBACK_PROVIDER` | empty | Optional distinct fallback provider |
+| `MODEL_GATEWAY_MAX_RETRIES` | `1` | Retries after initial provider failure |
+| `MODEL_GATEWAY_RETRY_BACKOFF_MS` | `150` | Linear retry backoff base (ms) |
+| `MODEL_GATEWAY_TIMEOUT_SECONDS` | `20` | Async timeout per provider attempt |
+| `MODEL_GATEWAY_RATE_LIMIT_REQUESTS` | `30` | Max requests per fixed window and key |
+| `MODEL_GATEWAY_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed window duration in seconds |
+| `MODEL_GATEWAY_SQLITE_PATH` | `./data/modelgate.db` | SQLite path when `MODEL_GATEWAY_DATABASE_URL` is unset |
+| `MODEL_GATEWAY_DATABASE_URL` | empty | PostgreSQL (`postgresql://` / `postgres://`) or SQLite SQLAlchemy URL (`DATABASE_URL` also accepted) |
+| `MODEL_GATEWAY_DB_POOL_SIZE` | `5` | SQLAlchemy connection pool size (PostgreSQL) |
+| `MODEL_GATEWAY_DB_MAX_OVERFLOW` | `10` | SQLAlchemy pool max overflow (PostgreSQL) |
+| `MODEL_GATEWAY_DB_AUTO_CREATE` | `true` (dev/SQLite), `false` (prod Postgres) | Auto-create schema at startup; keep `false` with Alembic in production |
+| `MODEL_GATEWAY_REDIS_URL` | empty | Redis URL (`REDIS_URL` also accepted) enabling distributed limiter & circuit breaker |
+| `MODEL_GATEWAY_REDIS_FAIL_OPEN` | `true` | Allow traffic (`true`) or return `503` (`false`) if Redis errors |
+| `OPENAI_COMPAT_BASE_URL` | empty | Optional upstream base URL (`https://.../v1`) |
+| `OPENAI_COMPAT_API_KEY` | empty | Optional upstream bearer key; never commit |
 
-- Replace the placeholder `MODEL_GATEWAY_API_KEYS` in `.env` before exposing the service; never commit `.env` or real provider keys (`OPENAI_COMPAT_API_KEY`).
-- Normal API routes and `/admin/*` endpoints share the same configured `MODEL_GATEWAY_API_KEYS` set (no separate admin RBAC or hashed/rotating key store yet).
-- `/metrics`, `/health/live`, and `/health/ready` are unauthenticated; restrict access via reverse proxy / firewall rules in shared environments.
-- SQLite stores metadata and a plain SHA-256 `prompt_hash` without raw prompt or completion bodies; unkeyed hashes of low-entropy prompts can still be guessed, so treat audit databases as sensitive metadata.
+## Endpoints
 
-## Current Known Limitations
+| Method | Route | Auth | Description |
+|---|---|---|---|
+| `GET` | `/health/live` | none | Process liveness |
+| `GET` | `/health/ready` | none | Provider registry, DB (`SELECT 1`), and Redis (`PING`, when configured) readiness |
+| `GET` | `/metrics` | optional (`MODEL_GATEWAY_METRICS_TOKEN`) | Prometheus exposition |
+| `GET` | `/v1/models` | user or admin key | Advertised model routes |
+| `POST` | `/v1/chat/completions` | user or admin key | OpenAI-style chat completion |
+| `GET` | `/admin/providers` | admin key (or user key if admin unset) | Configured adapters and circuit snapshots |
+| `GET` | `/admin/events?limit=20` | admin key (or user key if admin unset) | Recent prompt-hashed audit metadata |
 
-- **Single-process state:** Rate limits and circuit breaker states live in process memory; multi-worker or multi-replica deployments require Redis or external coordination.
-- **SQLite persistence:** Suitable for local MVP/single-host workloads only, not high-concurrency distributed deployments.
-- **Not implemented / not verified:** No live upstream provider integration test run, no Docker runtime verification, no streaming (`HTTP 501`), no cloud/production deployment, and no billing, multi-tenant administration, or distributed OpenTelemetry tracing.
+## Verification & Test Categories
+
+Tests are explicitly separated into:
+
+1. **Offline Unit & Integration (`-m "not live_provider and not infra"`):**
+   - Gateway routing, timeouts, retries, circuit breaking, fallback, schemas, SQLite `:memory:`/`file`, SQLAlchemy + `alembic upgrade head` on SQLite, distributed Redis Lua rate-limit/circuit behavior using protocol fakes, `OpenAICompatibleProvider` HTTPX transport mocks, RBAC/hashed keys/CORS/metrics.
+   - Local Windows 11 (`.venv`, Python 3.13.13): **57 passed, 2 skipped** (`test_infra_live.py` & `test_live_provider.py` skipped cleanly when external infra/creds are absent).
+2. **Infrastructure Integration (`-m infra`, CI `infra-integration` job):**
+   - Runs `alembic upgrade head` against real `postgres:16-alpine` and starts multi-worker `uvicorn --workers 2` connected to real PostgreSQL + `redis:7-alpine`, verifying cross-worker rate limiting and concurrent database writes.
+3. **Container Build & Runtime Smoke Test (CI `docker-verify` job):**
+   - Validates `docker compose config`, builds `Dockerfile`, runs container as `uid 10001`, verifies `/health/live`, `/health/ready`, `/v1/chat/completions`, and asserts secrets/prompts do not appear in container logs.
+4. **Opt-In Live Upstream Provider (`-m live_provider`, skipped by default):**
+   - Set `RUN_LIVE_PROVIDER_TESTS=1`, `OPENAI_COMPAT_BASE_URL`, `OPENAI_COMPAT_API_KEY`, and optionally `OPENAI_COMPAT_TEST_MODEL` locally to test against a live endpoint.
+
+## Optional Render Blueprint
+
+`render.yaml` defines a Blueprint with a multi-worker web service (`alembic upgrade head` pre-deploy command + `/health/ready`), managed PostgreSQL, and managed Key Value (Redis). Managed PostgreSQL / paid instance tiers may incur provider charges and are **not** automatically provisioned or deployed by this repository.
 
 ## License
 
