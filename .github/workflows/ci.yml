@@ -2,12 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**", "codex/**"]
   pull_request:
     branches: [main]
 
 jobs:
-  test:
+  offline-tests:
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -38,5 +38,102 @@ jobs:
       - name: Compile Python sources
         run: python -m compileall -q app tests scripts
 
-      - name: Run offline unit tests
-        run: python -m pytest -q
+      - name: Run offline unit and integration tests
+        run: python -m pytest -v -m "not live_provider and not infra"
+
+  infra-integration:
+    runs-on: ubuntu-latest
+    needs: offline-tests
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: modelgate
+          POSTGRES_USER: modelgate
+          POSTGRES_PASSWORD: modelgate_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U modelgate -d modelgate"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run Alembic migrations and multi-worker Postgres + Redis integration test
+        env:
+          MODEL_GATEWAY_DATABASE_URL: postgresql+psycopg://modelgate:modelgate_ci_password@127.0.0.1:5432/modelgate
+          MODEL_GATEWAY_REDIS_URL: redis://127.0.0.1:6379/0
+        run: |
+          python -m alembic upgrade head
+          python -m pytest -v -m infra
+
+  docker-verify:
+    runs-on: ubuntu-latest
+    needs: offline-tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Compose configuration
+        run: docker compose config -q
+
+      - name: Build container image
+        run: docker build -t modelgate:ci .
+
+      - name: Run container smoke test and verify non-root & clean logs
+        run: |
+          docker run -d --name modelgate-ci -p 127.0.0.1:8000:8000 \
+            -e MODEL_GATEWAY_ENV=production \
+            -e MODEL_GATEWAY_API_KEYS=ci-docker-smoke-test-key-32-chars-minimum \
+            -e MODEL_GATEWAY_PRIMARY_PROVIDER=mock \
+            modelgate:ci
+          trap "docker rm -f modelgate-ci >/dev/null 2>&1 || true" EXIT
+
+          UID_VALUE=$(docker exec modelgate-ci id -u)
+          if [ "$UID_VALUE" != "10001" ]; then
+            echo "Expected non-root UID 10001, got $UID_VALUE"
+            exit 1
+          fi
+
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8000/health/ready >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          curl -fsS http://127.0.0.1:8000/health/live | grep -q '"alive"'
+          curl -fsS http://127.0.0.1:8000/health/ready | grep -q '"ready"'
+
+          RESPONSE=$(curl -fsS -X POST http://127.0.0.1:8000/v1/chat/completions \
+            -H "Authorization: Bearer ci-docker-smoke-test-key-32-chars-minimum" \
+            -H "Content-Type: application/json" \
+            -d '{"model":"mock","messages":[{"role":"user","content":"docker-smoke-secret-prompt"}]}')
+          echo "$RESPONSE" | grep -q '"chat.completion"'
+
+          LOGS=$(docker logs modelgate-ci 2>&1)
+          if echo "$LOGS" | grep -qE 'ci-docker-smoke-test-key-32-chars-minimum|docker-smoke-secret-prompt'; then
+            echo "ERROR: Sensitive secret or prompt found in container logs!"
+            exit 1
+          fi

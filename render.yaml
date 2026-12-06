@@ -1,10 +1,14 @@
+# Render Blueprint for production multi-worker ModelGate deployment.
+# Managed PostgreSQL and Key Value (Redis) services incur provider charges unless
+# switched to an eligible free/sandbox tier; do not apply without explicit user approval.
 services:
   - type: web
     name: modelgate-api
     runtime: python
-    plan: free
+    plan: starter
     buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    preDeployCommand: alembic upgrade head
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers ${UVICORN_WORKERS:-2}
     healthCheckPath: /health/ready
     envVars:
       - key: PYTHON_VERSION
@@ -13,9 +17,45 @@ services:
         value: production
       - key: MODEL_GATEWAY_API_KEYS
         sync: false
+      - key: MODEL_GATEWAY_ADMIN_API_KEYS
+        sync: false
+      - key: MODEL_GATEWAY_METRICS_TOKEN
+        sync: false
+      - key: MODEL_GATEWAY_CORS_ORIGINS
+        sync: false
       - key: MODEL_GATEWAY_PRIMARY_PROVIDER
         value: mock
-      - key: MODEL_GATEWAY_SQLITE_PATH
-        value: /tmp/modelgate.db
+      - key: MODEL_GATEWAY_FALLBACK_PROVIDER
+        value: mock
+      - key: MODEL_GATEWAY_DB_AUTO_CREATE
+        value: "false"
+      - key: MODEL_GATEWAY_REDIS_FAIL_OPEN
+        value: "true"
       - key: MODEL_GATEWAY_RATE_LIMIT_REQUESTS
         value: "120"
+      - key: UVICORN_WORKERS
+        value: "2"
+      - key: OPENAI_COMPAT_BASE_URL
+        sync: false
+      - key: OPENAI_COMPAT_API_KEY
+        sync: false
+      - key: MODEL_GATEWAY_DATABASE_URL
+        fromDatabase:
+          name: modelgate-db
+          property: connectionString
+      - key: MODEL_GATEWAY_REDIS_URL
+        fromService:
+          type: keyvalue
+          name: modelgate-redis
+          property: connectionString
+
+  - type: keyvalue
+    name: modelgate-redis
+    plan: free
+    ipAllowList: []
+
+databases:
+  - name: modelgate-db
+    plan: free
+    databaseName: modelgate
+    user: modelgate
